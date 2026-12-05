@@ -8,8 +8,8 @@ from typing import Any, Dict, List, Optional, Union
 @dataclass
 class Qwen3_8Config:
     """
-    对应 `qwen3.8 27B/config.json` 的模型配置类。
-    支持直接从 JSON 配置文件加载所有超参数（含混合注意力、Gated DeltaNet 线性注意力、M-RoPE 及 MTP 配置）。
+    对应 `qwen3_5_text` 混合注意力架构的模型配置类（兼容 `Qwen 3.5 2B` BF16 与 `Qwen 3.8 27B` FP8）。
+    支持直接从 JSON 配置文件或模型目录加载所有超参数（含混合注意力、Gated DeltaNet 线性注意力、M-RoPE 及 MTP 配置）。
     """
 
     # 基础架构参数
@@ -31,6 +31,7 @@ class Qwen3_8Config:
     # 混合注意力层排布 (3 层 linear_attention + 1 层 full_attention 循环)
     full_attention_interval: int = 4
     layer_types: List[str] = field(default_factory=list)
+    mlp_only_layers: List[int] = field(default_factory=list)
 
     # Full Attention (GQA + Output Gate + Partial RoPE) 参数
     num_attention_heads: int = 24
@@ -60,12 +61,18 @@ class Qwen3_8Config:
     # 量化与多模态附加配置 (保留原始字典备查)
     vision_config: Optional[Dict[str, Any]] = None
     quantization_config: Optional[Dict[str, Any]] = None
+    fp8_mode: str = "auto"
 
     # 张量并行 (Tensor Parallelism) 配置
     tp_size: int = 1
     tp_rank: int = 0
 
     def __post_init__(self) -> None:
+        valid_fp8_modes = ("auto", "on_the_fly", "inplace", "cache")
+        if self.fp8_mode not in valid_fp8_modes:
+            raise ValueError(
+                f"不支持的 fp8_mode='{self.fp8_mode}'，可选值: {valid_fp8_modes}"
+            )
         if not self.layer_types:
             self.layer_types = [
                 "full_attention"
@@ -73,6 +80,32 @@ class Qwen3_8Config:
                 else "linear_attention"
                 for i in range(self.num_hidden_layers)
             ]
+
+    def validate_tp(self, tp_size: Optional[int] = None) -> None:
+        """校验给定张量并行度 `tp_size` 是否满足当前模型的头数与 FFN 整除约束。"""
+        tp = self.tp_size if tp_size is None else tp_size
+        if tp < 1:
+            raise ValueError(f"tp_size 必须 >= 1，当前为 {tp}")
+        if self.num_attention_heads % tp != 0:
+            raise ValueError(
+                f"num_attention_heads={self.num_attention_heads} 无法被 tp_size={tp} 整除！"
+            )
+        if not (self.num_key_value_heads % tp == 0 or tp % self.num_key_value_heads == 0):
+            raise ValueError(
+                f"num_key_value_heads={self.num_key_value_heads} 与 tp_size={tp} 不兼容（需满足整除或复制倍数关系）！"
+            )
+        if self.linear_num_key_heads % tp != 0:
+            raise ValueError(
+                f"linear_num_key_heads={self.linear_num_key_heads} 无法被 tp_size={tp} 整除！"
+            )
+        if self.linear_num_value_heads % tp != 0:
+            raise ValueError(
+                f"linear_num_value_heads={self.linear_num_value_heads} 无法被 tp_size={tp} 整除！"
+            )
+        if self.intermediate_size % tp != 0:
+            raise ValueError(
+                f"intermediate_size={self.intermediate_size} 无法被 tp_size={tp} 整除！"
+            )
 
     @property
     def rotary_dim(self) -> int:
@@ -147,10 +180,20 @@ class Qwen3_8Config:
     @classmethod
     def from_json_file(cls, config_path: Union[str, Path]) -> "Qwen3_8Config":
         """
-        从 `qwen3.8 27B/config.json` 读取并解析模型配置。
+        从配置文件或模型目录（如 `QWEN 3.5 2B`、`qwen3.8 27B`）读取并解析模型配置。
         自动兼容顶层多模态嵌套结构（提取 `text_config`）、纯文本配置结构以及 HuggingFace 网页复制格式。
         """
         path = Path(config_path)
+        if path.is_dir():
+            if (path / "config.json").is_file():
+                path = path / "config.json"
+            elif (path / "configjson").is_file():
+                path = path / "configjson"
+            else:
+                raise FileNotFoundError(
+                    f"目录 {path} 中未找到 `config.json`（或 `configjson`）！"
+                )
+
         raw: Dict[str, Any] = cls._parse_config_text(
             path.read_text(encoding="utf-8")
         )
@@ -171,12 +214,15 @@ class Qwen3_8Config:
                 "tie_word_embeddings", raw.get("tie_word_embeddings", False)
             ),
             dtype=text_cfg.get("dtype", "bfloat16"),
-            bos_token_id=text_cfg.get("bos_token_id", 248044),
+            bos_token_id=text_cfg.get(
+                "bos_token_id", text_cfg.get("eos_token_id", 248044)
+            ),
             eos_token_id=text_cfg.get("eos_token_id", 248044),
             pad_token_id=text_cfg.get("pad_token_id", None),
             max_position_embeddings=text_cfg.get("max_position_embeddings", 262144),
             full_attention_interval=text_cfg.get("full_attention_interval", 4),
             layer_types=list(text_cfg.get("layer_types", [])),
+            mlp_only_layers=list(text_cfg.get("mlp_only_layers", [])),
             num_attention_heads=text_cfg.get("num_attention_heads", 24),
             num_key_value_heads=text_cfg.get("num_key_value_heads", 4),
             head_dim=text_cfg.get("head_dim", 256),
@@ -201,5 +247,12 @@ class Qwen3_8Config:
                 "mtp_use_dedicated_embeddings", False
             ),
             vision_config=raw.get("vision_config"),
-            quantization_config=raw.get("quantization_config"),
+            quantization_config=raw.get(
+                "quantization_config", text_cfg.get("quantization_config")
+            ),
         )
+
+    @classmethod
+    def from_pretrained(cls, model_dir_or_config: Union[str, Path]) -> "Qwen3_8Config":
+        """从模型目录或配置文件路径加载模型配置（兼容 HuggingFace `from_pretrained` 用法）。"""
+        return cls.from_json_file(model_dir_or_config)

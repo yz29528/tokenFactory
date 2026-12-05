@@ -8,6 +8,9 @@ import torch.nn.functional as F
 from .config import Qwen3_8Config
 from .fp8_triton import can_use_triton_fp8_gemm, triton_block_fp8_linear
 
+VALID_FP8_MODES = ("auto", "on_the_fly", "inplace", "cache")
+_AUTO_CPU_CACHE_MAX_NUMEL = 16 * 1024 * 1024
+
 
 class Qwen3_8FP8Linear(nn.Module):
     """
@@ -40,6 +43,11 @@ class Qwen3_8FP8Linear(nn.Module):
         )
         self.block_h: int = int(block_size[0])
         self.block_w: int = int(block_size[1])
+        self.fp8_mode: str = config.fp8_mode if config is not None else "auto"
+        if self.fp8_mode not in VALID_FP8_MODES:
+            raise ValueError(
+                f"不支持的 fp8_mode='{self.fp8_mode}'，可选值: {VALID_FP8_MODES}"
+            )
 
         self.weight = nn.Parameter(torch.empty((out_features, in_features)))
         if bias:
@@ -62,6 +70,83 @@ class Qwen3_8FP8Linear(nn.Module):
         self._cached_dequant_meta: Optional[tuple] = None
         self.reset_parameters()
 
+    def _apply(self, fn: Any) -> "Qwen3_8FP8Linear":
+        """保持 float8_e4m3fn 权重与 float32 weight_scale_inv 不被 model.to(dtype=bfloat16) 改变精度。"""
+        is_fp8_w = hasattr(torch, "float8_e4m3fn") and (
+            self.weight.dtype == torch.float8_e4m3fn
+        )
+        saved_w = self.weight.data if is_fp8_w else None
+        saved_scale = (
+            self.weight_scale_inv.data
+            if self.weight_scale_inv is not None
+            else None
+        )
+        super()._apply(fn)
+        if saved_w is not None:
+            if saved_w.is_meta and not self.weight.is_meta:
+                self.weight.data = self.weight.data.to(dtype=torch.float8_e4m3fn)
+            else:
+                self.weight.data = saved_w.to(device=self.weight.device)
+        if saved_scale is not None and self.weight_scale_inv is not None:
+            if saved_scale.is_meta and not self.weight_scale_inv.is_meta:
+                self.weight_scale_inv.data = self.weight_scale_inv.data.to(
+                    dtype=torch.float32
+                )
+            else:
+                self.weight_scale_inv.data = saved_scale.to(
+                    device=self.weight.device, dtype=torch.float32
+                )
+        self._cached_dequant_weight = None
+        self._cached_dequant_meta = None
+        return self
+
+    def _load_from_state_dict(
+        self,
+        state_dict: dict,
+        prefix: str,
+        local_metadata: dict,
+        strict: bool,
+        missing_keys: list,
+        unexpected_keys: list,
+        error_msgs: list,
+    ) -> None:
+        """当从 state_dict 加载 float8_e4m3fn 权重时，自动同步 self.weight 的 dtype 以保留 FP8 类型与反量化链路。"""
+        w_key = prefix + "weight"
+        assign_to_params = local_metadata.get("assign_to_params_buffers", False)
+        if not assign_to_params and w_key in state_dict:
+            loaded_w = state_dict[w_key]
+            if isinstance(loaded_w, torch.Tensor) and loaded_w.dtype != self.weight.dtype:
+                is_loaded_fp8 = hasattr(torch, "float8_e4m3fn") and (
+                    loaded_w.dtype == torch.float8_e4m3fn
+                )
+                is_self_fp8 = hasattr(torch, "float8_e4m3fn") and (
+                    self.weight.dtype == torch.float8_e4m3fn
+                )
+                if is_loaded_fp8 or is_self_fp8:
+                    self.weight = nn.Parameter(
+                        self.weight.data.to(dtype=loaded_w.dtype),
+                        requires_grad=False if is_loaded_fp8 else self.weight.requires_grad,
+                    )
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
+        if hasattr(torch, "float8_e4m3fn") and self.weight.dtype == torch.float8_e4m3fn:
+            self.weight.requires_grad_(False)
+        if (
+            self.weight_scale_inv is not None
+            and not self.weight_scale_inv.is_meta
+            and self.weight_scale_inv.dtype != torch.float32
+        ):
+            self.weight_scale_inv.data = self.weight_scale_inv.data.to(torch.float32)
+        self._cached_dequant_weight = None
+        self._cached_dequant_meta = None
+
     def reset_parameters(self) -> None:
         self._cached_dequant_weight = None
         self._cached_dequant_meta = None
@@ -74,9 +159,40 @@ class Qwen3_8FP8Linear(nn.Module):
     def dequantize_weight(self, target_dtype: torch.dtype) -> torch.Tensor:
         """
         将 `128x128` 块级量化的 `weight` 与 `weight_scale_inv` 反量化至 `target_dtype`。
+        当维度整除块大小时采用零中间大张量的 4D 视图广播乘，避免 `repeat_interleave` 内存峰值暴涨。
         """
         if self.weight_scale_inv is None:
             return self.weight.to(target_dtype)
+
+        scale_h, scale_w = self.weight_scale_inv.shape
+        if (
+            self.out_features == scale_h * self.block_h
+            and self.in_features == scale_w * self.block_w
+        ):
+            if target_dtype in (torch.bfloat16, torch.float32):
+                w_cast = self.weight.to(target_dtype)
+                scale_4d = self.weight_scale_inv.to(target_dtype).view(
+                    scale_h, 1, scale_w, 1
+                )
+                w_4d = w_cast.view(scale_h, self.block_h, scale_w, self.block_w)
+                if w_cast.data_ptr() != self.weight.data_ptr():
+                    w_4d.mul_(scale_4d)
+                    return w_4d.reshape(self.out_features, self.in_features)
+                return (w_4d * scale_4d).reshape(self.out_features, self.in_features)
+
+            w_cast = self.weight.to(torch.float32)
+            scale_4d = self.weight_scale_inv.to(torch.float32).view(
+                scale_h, 1, scale_w, 1
+            )
+            w_4d = w_cast.view(scale_h, self.block_h, scale_w, self.block_w)
+            if w_cast.data_ptr() != self.weight.data_ptr():
+                w_4d.mul_(scale_4d)
+                return w_4d.reshape(self.out_features, self.in_features).to(target_dtype)
+            return (
+                (w_4d * scale_4d)
+                .reshape(self.out_features, self.in_features)
+                .to(target_dtype)
+            )
 
         w_fp = self.weight.to(torch.float32)
         scale = self.weight_scale_inv.to(torch.float32)
@@ -84,7 +200,42 @@ class Qwen3_8FP8Linear(nn.Module):
             self.block_w, dim=1
         )
         scale_expanded = scale_expanded[: self.out_features, : self.in_features]
+        if w_fp.data_ptr() != self.weight.data_ptr():
+            w_fp.mul_(scale_expanded)
+            return w_fp.to(target_dtype)
         return (w_fp * scale_expanded).to(target_dtype)
+
+    @torch.no_grad()
+    def dequantize_inplace(self, target_dtype: torch.dtype) -> None:
+        """将 `float8_e4m3fn` 权重反量化为 `target_dtype` 并原地替换参数，释放原始 FP8 与缩放因子显存。"""
+        if hasattr(torch, "float8_e4m3fn") and self.weight.dtype == torch.float8_e4m3fn:
+            deq = self.dequantize_weight(target_dtype)
+            self.weight = nn.Parameter(deq, requires_grad=False)
+            self.register_buffer("weight_scale_inv", None, persistent=False)
+            self._cached_dequant_weight = None
+            self._cached_dequant_meta = None
+
+    def _resolve_fp8_mode(self, x: torch.Tensor) -> str:
+        if self.fp8_mode != "auto":
+            return self.fp8_mode
+        if x.is_cuda:
+            return "on_the_fly"
+        if self.weight.numel() <= _AUTO_CPU_CACHE_MAX_NUMEL:
+            return "cache"
+        return "on_the_fly"
+
+    def _dequantize_linear(
+        self, x: torch.Tensor, bias: Optional[torch.Tensor]
+    ) -> torch.Tensor:
+        mode = self._resolve_fp8_mode(x)
+        if mode == "inplace":
+            self.dequantize_inplace(x.dtype)
+            return F.linear(x, self.weight, bias)
+        if mode == "cache":
+            w = self._get_cached_dequantized_weight(x.dtype)
+            return F.linear(x, w, bias)
+        w = self.dequantize_weight(x.dtype)
+        return F.linear(x, w, bias)
 
     def _get_cached_dequantized_weight(self, target_dtype: torch.dtype) -> torch.Tensor:
         """
@@ -111,6 +262,8 @@ class Qwen3_8FP8Linear(nn.Module):
     def _can_use_cuda_scaled_mm(self, x: torch.Tensor) -> bool:
         if not (x.is_cuda and hasattr(torch, "_scaled_mm")):
             return False
+        if self.weight_scale_inv is not None and self.weight_scale_inv.numel() != 1:
+            return False
         major, minor = torch.cuda.get_device_capability(x.device)
         if (major, minor) < (8, 9):
             return False
@@ -129,21 +282,26 @@ class Qwen3_8FP8Linear(nn.Module):
         x_2d = x.reshape(-1, self.in_features)
         fp8_max = 448.0
         amax = x_2d.abs().max().clamp(min=1e-12)
-        x_scale = (amax / fp8_max).to(torch.float32)
+        x_scale = (amax / fp8_max).reshape(1).to(torch.float32)
         x_fp8 = (x_2d.float() / x_scale).clamp(-fp8_max, fp8_max).to(
             torch.float8_e4m3fn
         )
 
         if self.weight_scale_inv is not None and self.weight_scale_inv.numel() == 1:
             w_scale = self.weight_scale_inv.reshape(1).to(torch.float32)
+            supports_epilogue_bias = x.dtype in (torch.float16, torch.bfloat16)
             out = torch._scaled_mm(
                 x_fp8,
                 self.weight.t(),
                 scale_a=x_scale,
                 scale_b=w_scale,
-                bias=bias,
+                bias=bias if supports_epilogue_bias else None,
                 out_dtype=x.dtype,
             )
+            if isinstance(out, tuple):
+                out = out[0]
+            if bias is not None and not supports_epilogue_bias:
+                out = out + bias.to(out.dtype)
             return out.reshape(*orig_shape[:-1], self.out_features)
 
         # 128x128 块级缩放下，沿 K 维分块调用 _scaled_mm 累加
@@ -154,8 +312,7 @@ class Qwen3_8FP8Linear(nn.Module):
         for k_idx, k_start in enumerate(range(0, self.in_features, self.block_w)):
             k_end = min(k_start + self.block_w, self.in_features)
             if (k_end - k_start) % 16 != 0:
-                w = self._get_cached_dequantized_weight(x.dtype)
-                return F.linear(x, w, bias)
+                return self._dequantize_linear(x, bias)
             x_blk = x_fp8[:, k_start:k_end].contiguous()
             w_blk_t = self.weight[:, k_start:k_end].contiguous().t()
             blk_mm = torch._scaled_mm(
@@ -165,6 +322,8 @@ class Qwen3_8FP8Linear(nn.Module):
                 scale_b=one_scale,
                 out_dtype=torch.float32,
             )
+            if isinstance(blk_mm, tuple):
+                blk_mm = blk_mm[0]
             if self.weight_scale_inv is not None:
                 col_scale = (
                     self.weight_scale_inv[:, k_idx]
@@ -185,7 +344,7 @@ class Qwen3_8FP8Linear(nn.Module):
             self.weight.dtype == torch.float8_e4m3fn
         )
         if is_float8_weight:
-            if can_use_triton_fp8_gemm(x):
+            if can_use_triton_fp8_gemm(x, self.block_w):
                 return triton_block_fp8_linear(
                     x=x,
                     weight=self.weight,
@@ -196,8 +355,7 @@ class Qwen3_8FP8Linear(nn.Module):
                 )
             if self._can_use_cuda_scaled_mm(x):
                 return self._cuda_fp8_scaled_mm(x, bias)
-            w = self._get_cached_dequantized_weight(x.dtype)
-            return F.linear(x, w, bias)
+            return self._dequantize_linear(x, bias)
         return F.linear(x, self.weight, bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -266,6 +424,23 @@ class ColumnParallelFP8Linear(Qwen3_8FP8Linear):
             bias=bias,
             config=config,
         )
+        self.full_block_h: int = self.block_h
+        if self.tp_size > 1 and self.is_fp8:
+            if self.partition_sizes is not None:
+                eff_block_h = math.gcd(
+                    self.block_h, *(p // self.tp_size for p in self.partition_sizes)
+                )
+            else:
+                eff_block_h = math.gcd(self.block_h, self.out_features)
+            if eff_block_h != self.block_h:
+                self.block_h = eff_block_h
+                scale_h = math.ceil(self.out_features / self.block_h)
+                scale_w = math.ceil(self.in_features / self.block_w)
+                self.register_buffer(
+                    "weight_scale_inv",
+                    torch.ones((scale_h, scale_w), dtype=torch.float32),
+                    persistent=True,
+                )
 
     @torch.no_grad()
     def slice_full_tensor(
@@ -275,12 +450,18 @@ class ColumnParallelFP8Linear(Qwen3_8FP8Linear):
         if self.tp_size == 1:
             return full_tensor.clone()
 
-        divisor = self.block_h if is_scale else 1
+        if is_scale:
+            full_block_h = (
+                self.full_block_h
+                if math.ceil(self.global_out_features / self.full_block_h)
+                == full_tensor.shape[0]
+                else math.ceil(self.global_out_features / full_tensor.shape[0])
+            )
+        else:
+            full_block_h = 1
 
         if self.partition_sizes is not None:
-            if is_scale and any(
-                (p // self.tp_size) < self.block_h for p in self.partition_sizes
-            ):
+            if is_scale:
                 assert self.weight_scale_inv is not None
                 local_scale_rows = self.weight_scale_inv.shape[0]
                 row_indices: List[int] = []
@@ -299,7 +480,7 @@ class ColumnParallelFP8Linear(Qwen3_8FP8Linear):
                         rem -= local_p
                         global_offset += p_size
                     row_indices.append(
-                        min(chosen_global_row // self.block_h, full_tensor.shape[0] - 1)
+                        min(chosen_global_row // full_block_h, full_tensor.shape[0] - 1)
                     )
                 idx_t = torch.tensor(
                     row_indices, dtype=torch.long, device=full_tensor.device
@@ -308,13 +489,12 @@ class ColumnParallelFP8Linear(Qwen3_8FP8Linear):
             shards = []
             offset = 0
             for p_size in self.partition_sizes:
-                scaled_p = math.ceil(p_size / divisor)
-                shard_len = math.ceil((p_size // self.tp_size) / divisor)
+                shard_len = p_size // self.tp_size
                 start = offset + min(
-                    self.tp_rank * shard_len, max(0, scaled_p - shard_len)
+                    self.tp_rank * shard_len, max(0, p_size - shard_len)
                 )
                 shards.append(full_tensor[start : start + shard_len])
-                offset += scaled_p
+                offset += p_size
             return torch.cat(shards, dim=0).contiguous()
 
         eff_rank = self.tp_rank // self.kv_replicate_factor
@@ -322,7 +502,7 @@ class ColumnParallelFP8Linear(Qwen3_8FP8Linear):
             local_scale_rows = math.ceil(self.out_features / self.block_h)
             row_indices = [
                 min(
-                    (eff_rank * self.out_features + i * self.block_h) // self.block_h,
+                    (eff_rank * self.out_features + i * self.block_h) // full_block_h,
                     full_tensor.shape[0] - 1,
                 )
                 for i in range(local_scale_rows)
@@ -342,6 +522,14 @@ class ColumnParallelFP8Linear(Qwen3_8FP8Linear):
         """从完整单卡 `Qwen3_8FP8Linear` 切片加载本卡的列并行权重与 FP8 缩放系数。"""
         self._cached_dequant_weight = None
         self._cached_dequant_meta = None
+        if full_linear.weight.dtype != self.weight.dtype:
+            is_full_fp8 = hasattr(torch, "float8_e4m3fn") and (
+                full_linear.weight.dtype == torch.float8_e4m3fn
+            )
+            self.weight = nn.Parameter(
+                self.weight.data.to(dtype=full_linear.weight.dtype),
+                requires_grad=False if is_full_fp8 else self.weight.requires_grad,
+            )
         self.weight.copy_(self.slice_full_tensor(full_linear.weight, is_scale=False))
         if self.bias is not None and full_linear.bias is not None:
             self.bias.copy_(self.slice_full_tensor(full_linear.bias, is_scale=False))
@@ -387,6 +575,18 @@ class RowParallelFP8Linear(Qwen3_8FP8Linear):
             bias=bias,
             config=config,
         )
+        self.full_block_w: int = self.block_w
+        if self.tp_size > 1 and self.is_fp8:
+            eff_block_w = math.gcd(self.block_w, self.in_features)
+            if eff_block_w != self.block_w:
+                self.block_w = eff_block_w
+                scale_h = math.ceil(self.out_features / self.block_h)
+                scale_w = math.ceil(self.in_features / self.block_w)
+                self.register_buffer(
+                    "weight_scale_inv",
+                    torch.ones((scale_h, scale_w), dtype=torch.float32),
+                    persistent=True,
+                )
 
     @torch.no_grad()
     def slice_full_tensor(
@@ -397,10 +597,16 @@ class RowParallelFP8Linear(Qwen3_8FP8Linear):
             return full_tensor.clone()
 
         if is_scale:
+            full_block_w = (
+                self.full_block_w
+                if math.ceil(self.global_in_features / self.full_block_w)
+                == full_tensor.shape[1]
+                else math.ceil(self.global_in_features / full_tensor.shape[1])
+            )
             local_scale_cols = math.ceil(self.in_features / self.block_w)
             col_indices = [
                 min(
-                    (self.tp_rank * self.in_features + i * self.block_w) // self.block_w,
+                    (self.tp_rank * self.in_features + i * self.block_w) // full_block_w,
                     full_tensor.shape[1] - 1,
                 )
                 for i in range(local_scale_cols)
@@ -420,6 +626,14 @@ class RowParallelFP8Linear(Qwen3_8FP8Linear):
         """从完整单卡 `Qwen3_8FP8Linear` 切片加载本卡的行并行权重与 FP8 缩放系数。"""
         self._cached_dequant_weight = None
         self._cached_dequant_meta = None
+        if full_linear.weight.dtype != self.weight.dtype:
+            is_full_fp8 = hasattr(torch, "float8_e4m3fn") and (
+                full_linear.weight.dtype == torch.float8_e4m3fn
+            )
+            self.weight = nn.Parameter(
+                self.weight.data.to(dtype=full_linear.weight.dtype),
+                requires_grad=False if is_full_fp8 else self.weight.requires_grad,
+            )
         self.weight.copy_(self.slice_full_tensor(full_linear.weight, is_scale=False))
         if self.bias is not None and full_linear.bias is not None:
             self.bias.copy_(full_linear.bias)

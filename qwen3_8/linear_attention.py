@@ -1,3 +1,4 @@
+from typing import Dict, Optional, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -49,7 +50,10 @@ class Qwen3_8LinearAttention(nn.Module):
         # 当前 TP Rank 本地分片头数与通道维
         self.num_k_heads = self.global_num_k_heads // self.tp_size
         self.num_v_heads = self.global_num_v_heads // self.tp_size
-        self.num_v_per_k = self.num_v_heads // self.num_k_heads    # 3
+        assert self.num_v_heads % self.num_k_heads == 0, (
+            f"本地 num_v_heads={self.num_v_heads} 无法被 num_k_heads={self.num_k_heads} 整除！"
+        )
+        self.num_v_per_k = self.num_v_heads // self.num_k_heads    # Qwen3.8-27B 为 3，Qwen3.5-2B 为 1
 
         self.global_key_dim = self.global_num_k_heads * self.head_k_dim      # 2048
         self.global_value_dim = self.global_num_v_heads * self.head_v_dim    # 6144
@@ -91,10 +95,10 @@ class Qwen3_8LinearAttention(nn.Module):
             padding=self.conv_kernel_size - 1,
             bias=False,
         )
-        self.A_log = nn.Parameter(torch.zeros(self.num_v_heads))
+        self.A_log = nn.Parameter(torch.zeros(self.num_v_heads, dtype=torch.float32))
         self.dt_bias = nn.Parameter(torch.ones(self.num_v_heads))
         self.norm = Qwen3_8RMSNormGated(
-            self.value_dim, eps=config.rms_norm_eps, head_dim=self.head_v_dim
+            self.head_v_dim, eps=config.rms_norm_eps, head_dim=self.head_v_dim
         )
 
         # 3. 后段：行并行输出投影 + 单次 AllReduce
@@ -104,6 +108,47 @@ class Qwen3_8LinearAttention(nn.Module):
             bias=False,
             config=config,
         )
+        self._chunk_mask_cache: Dict[
+            Tuple[torch.device, int], Tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+        ] = {}
+
+    def _get_chunk_masks(
+        self, device: torch.device, c_len: int
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """懒加载并复用 `(device, c_len)` 下三角掩码与单位阵，避免 48 层每次分块重复分配。"""
+        key = (device, c_len)
+        cached = self._chunk_mask_cache.get(key)
+        if cached is None:
+            tril_mask = torch.tril(
+                torch.ones((c_len, c_len), dtype=torch.bool, device=device)
+            )
+            strict_tril_mask = torch.tril(
+                torch.ones((c_len, c_len), dtype=torch.bool, device=device),
+                diagonal=-1,
+            )
+            eye = torch.eye(c_len, dtype=torch.float32, device=device).unsqueeze(0)
+            cached = (tril_mask, strict_tril_mask, eye)
+            self._chunk_mask_cache[key] = cached
+        return cached
+
+    def _apply(self, fn):
+        """保持 `A_log` 与 `linear_attn.norm.weight` 始终为 float32（对齐 Qwen 3.5/3.8 检查点精度）。"""
+        saved_a_log = self.A_log.data
+        saved_norm_w = self.norm.weight.data
+        super()._apply(fn)
+        if saved_a_log.is_meta and not self.A_log.is_meta:
+            self.A_log.data = self.A_log.data.to(dtype=torch.float32)
+        else:
+            self.A_log.data = saved_a_log.to(
+                device=self.A_log.device, dtype=torch.float32
+            )
+        if saved_norm_w.is_meta and not self.norm.weight.is_meta:
+            self.norm.weight.data = self.norm.weight.data.to(dtype=torch.float32)
+        else:
+            self.norm.weight.data = saved_norm_w.to(
+                device=self.norm.weight.device, dtype=torch.float32
+            )
+        return self
 
     @torch.no_grad()
     def load_tp_from_full_layer(self, full_layer: "Qwen3_8LinearAttention") -> None:
@@ -118,7 +163,7 @@ class Qwen3_8LinearAttention(nn.Module):
         )
         self.conv1d.weight.copy_(conv_w)
 
-        # 按 local_num_v_heads 切分 in_proj_b, in_proj_a, A_log, dt_bias 与 norm.weight
+        # 按 local_num_v_heads 切分 in_proj_b, in_proj_a, A_log, dt_bias；norm 权重为 [head_v_dim] 跨 Head 共享
         v_start = self.tp_rank * self.num_v_heads
         v_end = v_start + self.num_v_heads
         self.in_proj_b.weight.copy_(full_layer.in_proj_b.weight[v_start:v_end])
@@ -126,9 +171,7 @@ class Qwen3_8LinearAttention(nn.Module):
         self.A_log.copy_(full_layer.A_log[v_start:v_end])
         self.dt_bias.copy_(full_layer.dt_bias[v_start:v_end])
 
-        dim_start = self.tp_rank * self.value_dim
-        dim_end = dim_start + self.value_dim
-        self.norm.weight.copy_(full_layer.norm.weight[dim_start:dim_end])
+        self.norm.weight.copy_(full_layer.norm.weight)
 
     def _causal_conv1d_step(
         self,
@@ -171,8 +214,12 @@ class Qwen3_8LinearAttention(nn.Module):
         q_fp32 = F.normalize(q.float(), p=2.0, dim=-1) * (self.head_k_dim**-0.5)
         k_fp32 = F.normalize(k.float(), p=2.0, dim=-1)
 
-        q_exp = torch.repeat_interleave(q_fp32, self.num_v_per_k, dim=1)
-        k_exp = torch.repeat_interleave(k_fp32, self.num_v_per_k, dim=1)
+        if self.num_v_per_k > 1:
+            q_exp = torch.repeat_interleave(q_fp32, self.num_v_per_k, dim=1)
+            k_exp = torch.repeat_interleave(k_fp32, self.num_v_per_k, dim=1)
+        else:
+            q_exp = q_fp32
+            k_exp = k_fp32
         v_fp32 = v.float()
 
         decay_rate = -torch.exp(self.A_log.float()) * F.softplus(
@@ -185,10 +232,10 @@ class Qwen3_8LinearAttention(nn.Module):
             alpha_0 = torch.exp(decay_rate[0]).unsqueeze(-1).unsqueeze(-1)
             beta_0 = beta[0].unsqueeze(-1)
             req_ssm_state.mul_(alpha_0)
-            v_pred = torch.einsum("hkd,hk->hd", req_ssm_state, k_exp[0])
+            v_pred = torch.matmul(k_exp[0].unsqueeze(-2), req_ssm_state).squeeze(-2)
             delta = beta_0 * (v_fp32[0] - v_pred)
-            req_ssm_state.add_(torch.einsum("hk,hd->hkd", k_exp[0], delta))
-            o_0 = torch.einsum("hkd,hk->hd", req_ssm_state, q_exp[0])
+            req_ssm_state.add_(k_exp[0].unsqueeze(-1) * delta.unsqueeze(-2))
+            o_0 = torch.matmul(q_exp[0].unsqueeze(-2), req_ssm_state).squeeze(-2)
             return o_0.unsqueeze(0).to(orig_dtype)
 
         chunk_outputs = []
@@ -204,19 +251,12 @@ class Qwen3_8LinearAttention(nn.Module):
 
             gamma = torch.cumsum(g_h, dim=-1)           # [H, C]
             diff = gamma.unsqueeze(-1) - gamma.unsqueeze(-2)  # [H, C, C]
-            tril_mask = torch.tril(
-                torch.ones((c_len, c_len), dtype=torch.bool, device=q.device)
-            )
-            strict_tril_mask = torch.tril(
-                torch.ones((c_len, c_len), dtype=torch.bool, device=q.device),
-                diagonal=-1,
-            )
+            tril_mask, strict_tril_mask, eye = self._get_chunk_masks(q.device, c_len)
 
             gamma_tril = torch.exp(diff.masked_fill(~tril_mask, float("-inf")))
             gamma_strict_tril = gamma_tril.masked_fill(~strict_tril_mask, 0.0)
 
             kk = torch.matmul(k_h, k_h.transpose(-1, -2))  # [H, C, C]
-            eye = torch.eye(c_len, dtype=torch.float32, device=q.device).unsqueeze(0)
             lhs = eye + beta_h.unsqueeze(-1) * gamma_strict_tril * kk
 
             exp_gamma = torch.exp(gamma).unsqueeze(-1)     # [H, C, 1]
@@ -249,12 +289,66 @@ class Qwen3_8LinearAttention(nn.Module):
         layer_conv_state: torch.Tensor,
         layer_ssm_state: torch.Tensor,
         req_indices: torch.Tensor,    # [B]
+        single_req_idx: Optional[int] = None,
     ) -> torch.Tensor:
         """
         针对纯 Decode 批次 (所有请求 `ext_len == 1`) 的全批次融合向量化更新：
-        消除按 `batch_size` 的 Python 循环，一次性完成全部请求的因果卷积与 Gated DeltaNet 单步递推。
+        - 当 `bsz == 1` 时直接对状态张量视图原地更新，零整状态张量拷贝；
+        - 当 `bsz > 1` 时使用批量矩阵乘与原地更新，消除按 `batch_size` 的 Python 循环。
         """
         bsz = req_indices.shape[0]
+        if bsz == 1:
+            r_idx = (
+                single_req_idx
+                if single_req_idx is not None
+                else int(req_indices[0].item())
+            )
+            req_conv_state = layer_conv_state[r_idx]
+            padded = torch.cat([req_conv_state, qkv[0].unsqueeze(-1)], dim=-1)
+            req_conv_state.copy_(padded[:, -(self.conv_kernel_size - 1) :])
+
+            conv_out = F.silu(
+                F.conv1d(
+                    padded.unsqueeze(0),
+                    self.conv1d.weight,
+                    bias=self.conv1d.bias,
+                    groups=self.conv_dim,
+                )
+                .squeeze(0)
+                .squeeze(-1)
+            )
+            q, k, v = conv_out.split(
+                [self.key_dim, self.key_dim, self.value_dim], dim=-1
+            )
+            q = q.view(self.num_k_heads, self.head_k_dim)
+            k = k.view(self.num_k_heads, self.head_k_dim)
+            v = v.view(self.num_v_heads, self.head_v_dim)
+
+            orig_dtype = q.dtype
+            q_fp32 = F.normalize(q.float(), p=2.0, dim=-1) * (self.head_k_dim**-0.5)
+            k_fp32 = F.normalize(k.float(), p=2.0, dim=-1)
+            if self.num_v_per_k > 1:
+                q_exp = torch.repeat_interleave(q_fp32, self.num_v_per_k, dim=0)
+                k_exp = torch.repeat_interleave(k_fp32, self.num_v_per_k, dim=0)
+            else:
+                q_exp = q_fp32
+                k_exp = k_fp32
+            v_fp32 = v.float()
+
+            decay_rate = -torch.exp(self.A_log.float()) * F.softplus(
+                a[0].float() + self.dt_bias.float()
+            )
+            alpha = torch.exp(decay_rate).unsqueeze(-1).unsqueeze(-1)
+            beta = torch.sigmoid(b[0].float()).unsqueeze(-1)
+
+            req_ssm_state = layer_ssm_state[r_idx]
+            req_ssm_state.mul_(alpha)
+            v_pred = torch.matmul(k_exp.unsqueeze(-2), req_ssm_state).squeeze(-2)
+            delta = beta * (v_fp32 - v_pred)
+            req_ssm_state.add_(k_exp.unsqueeze(-1) * delta.unsqueeze(-2))
+            out = torch.matmul(q_exp.unsqueeze(-2), req_ssm_state).squeeze(-2)
+            return out.reshape(1, self.value_dim).to(orig_dtype)
+
         conv_states = layer_conv_state[req_indices]  # [B, conv_dim, kernel_size - 1]
         padded = torch.cat([conv_states, qkv.unsqueeze(-1)], dim=-1)
         layer_conv_state[req_indices] = padded[:, :, -(self.conv_kernel_size - 1) :]
@@ -278,8 +372,12 @@ class Qwen3_8LinearAttention(nn.Module):
         orig_dtype = q.dtype
         q_fp32 = F.normalize(q.float(), p=2.0, dim=-1) * (self.head_k_dim**-0.5)
         k_fp32 = F.normalize(k.float(), p=2.0, dim=-1)
-        q_exp = torch.repeat_interleave(q_fp32, self.num_v_per_k, dim=1)
-        k_exp = torch.repeat_interleave(k_fp32, self.num_v_per_k, dim=1)
+        if self.num_v_per_k > 1:
+            q_exp = torch.repeat_interleave(q_fp32, self.num_v_per_k, dim=1)
+            k_exp = torch.repeat_interleave(k_fp32, self.num_v_per_k, dim=1)
+        else:
+            q_exp = q_fp32
+            k_exp = k_fp32
         v_fp32 = v.float()
 
         decay_rate = -torch.exp(self.A_log.float()) * F.softplus(
@@ -288,13 +386,14 @@ class Qwen3_8LinearAttention(nn.Module):
         alpha = torch.exp(decay_rate).unsqueeze(-1).unsqueeze(-1)  # [B, H, 1, 1]
         beta = torch.sigmoid(b.float()).unsqueeze(-1)              # [B, H, 1]
 
-        states = layer_ssm_state[req_indices] * alpha              # [B, H, K, V]
-        v_pred = torch.einsum("bhkd,bhk->bhd", states, k_exp)
+        states = layer_ssm_state[req_indices]                      # [B, H, K, V]
+        states.mul_(alpha)
+        v_pred = torch.matmul(k_exp.unsqueeze(-2), states).squeeze(-2)
         delta = beta * (v_fp32 - v_pred)
-        states = states + torch.einsum("bhk,bhd->bhkd", k_exp, delta)
+        states.add_(k_exp.unsqueeze(-1) * delta.unsqueeze(-2))
         layer_ssm_state[req_indices] = states
 
-        out = torch.einsum("bhkd,bhk->bhd", states, q_exp)
+        out = torch.matmul(q_exp.unsqueeze(-2), states).squeeze(-2)
         return out.reshape(bsz, self.value_dim).to(orig_dtype)
 
     def forward(
@@ -314,6 +413,14 @@ class Qwen3_8LinearAttention(nn.Module):
 
         # 3. 若整个批次均为单步 Decode，走全批次无循环向量化快速路径
         if all(ext_len == 1 for ext_len in forward_batch.extend_lens):
+            single_idx = (
+                forward_batch.req_pool_indices_list[0]
+                if (
+                    forward_batch.batch_size == 1
+                    and forward_batch.req_pool_indices_list is not None
+                )
+                else None
+            )
             attn_out = self._batched_decode_step(
                 qkv=qkv,
                 b=b,
@@ -321,6 +428,7 @@ class Qwen3_8LinearAttention(nn.Module):
                 layer_conv_state=layer_conv_state,
                 layer_ssm_state=layer_ssm_state,
                 req_indices=forward_batch.req_pool_indices,
+                single_req_idx=single_idx,
             )
             attn_out = self.norm(attn_out, z)
             return self.out_proj(attn_out)

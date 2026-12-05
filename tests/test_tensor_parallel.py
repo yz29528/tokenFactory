@@ -50,6 +50,9 @@ def test_tp4_full_27b_meta_shapes() -> None:
     assert sd[
         "model.language_model.layers.0.linear_attn.out_proj.weight_scale_inv"
     ].shape == (40, 12)
+    assert sd[
+        "model.language_model.layers.0.linear_attn.norm.weight"
+    ].shape == (128,)
 
     # 2. Full Attention (GQA):
     #    q_proj: ColumnParallel [12288 // 4 = 3072, 5120], k_proj: [1024 // 4 = 256, 5120]

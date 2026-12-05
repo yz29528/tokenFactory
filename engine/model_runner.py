@@ -1,5 +1,8 @@
-from typing import Dict, List, Optional, Tuple
+from dataclasses import replace
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple, Union
 import torch
+import torch.distributed as dist
 
 from qwen3_8 import (
     ForwardBatch,
@@ -33,8 +36,16 @@ class ModelRunner:
         dtype: torch.dtype = torch.float32,
         state_pool: Optional[ReqToStatePool] = None,
         enable_mtp: bool = False,
+        model_path: Optional[Union[str, Path]] = None,
+        fp8_mode: Optional[str] = None,
+        tp_group: Optional[Any] = None,
+        tp_backend: Optional[str] = None,
     ):
+        resolved_fp8_mode = fp8_mode if fp8_mode is not None else config.fp8_mode
+        if resolved_fp8_mode != config.fp8_mode:
+            config = replace(config, fp8_mode=resolved_fp8_mode)
         self.config = config
+        self.fp8_mode = resolved_fp8_mode
         self.max_reqs = max_reqs
         self.max_context_len = max_context_len
         self.max_total_tokens = max_total_tokens
@@ -42,12 +53,57 @@ class ModelRunner:
         self.device = device
         self.dtype = dtype
         self.enable_mtp = enable_mtp
+        self.model_path = model_path
+        self.tp_size = config.tp_size
+        self.tp_rank = config.tp_rank
+        self.tp_group = tp_group
+        self.tp_backend = tp_backend
 
-        self.model = Qwen3_8ForCausalLM(config, enable_mtp=enable_mtp).to(
-            device=device, dtype=dtype
+        prev_default_dtype = torch.get_default_dtype()
+        set_default = (
+            dtype.is_floating_point
+            if hasattr(dtype, "is_floating_point")
+            else False
         )
+        if set_default:
+            torch.set_default_dtype(dtype)
+        try:
+            if model_path is not None:
+                # 使用 meta 设备零显存建图，跳过 27B Kaiming 随机初始化与 BF16 瞬时双倍显存峰值
+                with torch.device("meta"):
+                    self.model = Qwen3_8ForCausalLM(config, enable_mtp=enable_mtp)
+            else:
+                with torch.device(device):
+                    self.model = Qwen3_8ForCausalLM(config, enable_mtp=enable_mtp)
+        finally:
+            if set_default:
+                torch.set_default_dtype(prev_default_dtype)
+
+        if model_path is not None:
+            self.model.load_hf_safetensors(
+                model_path, strict=True, device=device, dtype=dtype
+            )
+        else:
+            self.model = self.model.to(device=device, dtype=dtype)
+        if config.tie_word_embeddings:
+            self.model.lm_head.weight = self.model.model.language_model.embed_tokens.weight
+        if self.fp8_mode == "inplace":
+            self.model.dequantize_fp8_weights_inplace(dtype)
         self.model.eval()
         self.model.requires_grad_(False)
+        if self.tp_size > 1:
+            if self.tp_backend == "gloo" and str(self.device).startswith("cuda"):
+                tp_group_ref = self.tp_group
+                target_dev = self.device
+
+                def _gloo_cuda_all_reduce(tensor: torch.Tensor) -> torch.Tensor:
+                    cpu_t = tensor.detach().cpu()
+                    dist.all_reduce(cpu_t, op=dist.ReduceOp.SUM, group=tp_group_ref)
+                    return cpu_t.to(device=target_dev, dtype=tensor.dtype)
+
+                self.model.set_all_reduce_fn(_gloo_cuda_all_reduce)
+            elif self.tp_group is not None:
+                self.model.set_tp_group(self.tp_group)
 
         self.cache_pool = Qwen3_8HybridCachePool(
             config=config,
@@ -74,8 +130,21 @@ class ModelRunner:
         self._req_synced_lens: List[int] = [0] * max_reqs
         self.last_mtp_draft_tokens: List[int] = []
         # 记录每个物理 KV 槽位在 MTP 层对应的主模型隐状态及当时使用的 next_token，用于前缀复用边界校准
+        self._mtp_hidden_buffer: Optional[torch.Tensor] = (
+            torch.empty(
+                (max_total_tokens, config.hidden_size),
+                dtype=dtype,
+                device=self.device,
+            )
+            if (enable_mtp and self.model.mtp is not None)
+            else None
+        )
         self._mtp_slot_hidden: Dict[int, torch.Tensor] = {}
         self._mtp_slot_next_tok: Dict[int, int] = {}
+        # 写入版本号与每请求已校验前缀长度，避免无覆写时每步全前缀 O(seq_len) 扫描
+        self._mtp_global_write_epoch: int = 0
+        self._mtp_req_checked_epoch: List[int] = [-1] * max_reqs
+        self._mtp_req_verified_len: List[int] = [0] * max_reqs
 
     @property
     def state_pool(self) -> ReqToStatePool:
@@ -87,23 +156,36 @@ class ModelRunner:
         """清空已完成或新准入请求在 48 层 Gated DeltaNet 线性注意力中的工作区状态及映射同步游标。"""
         self.cache_pool.reset_req_linear_state(req_idx)
         self._req_synced_lens[req_idx] = 0
+        self._mtp_req_checked_epoch[req_idx] = -1
+        self._mtp_req_verified_len[req_idx] = 0
 
     @torch.inference_mode()
     def restore_req_linear_state(self, snapshot_slot: int, req_idx: int) -> None:
         """将 RadixCache 状态锚点的快照 (`snapshot_slot`) 深拷贝恢复至请求工作区 (`req_idx`)。"""
         self.cache_pool.restore_req_snapshot(snapshot_slot, req_idx)
         self._req_synced_lens[req_idx] = 0
+        self._mtp_req_checked_epoch[req_idx] = -1
+        self._mtp_req_verified_len[req_idx] = 0
 
     def invalidate_req_synced_len(self, req_idx: int, pos: int = 0) -> None:
         """当 CPU 侧 `req_to_token` 表发生前缀去重覆写时，回退设备端同步游标以强制刷新。"""
         if pos < self._req_synced_lens[req_idx]:
             self._req_synced_lens[req_idx] = pos
+            self._mtp_req_checked_epoch[req_idx] = -1
+            self._mtp_req_verified_len[req_idx] = min(
+                self._mtp_req_verified_len[req_idx], pos
+            )
 
     def free_mtp_slots(self, slots: List[int]) -> None:
         """当物理 KV 槽位被释放回收时，同步清理其关联的 MTP 隐状态与边界 Token 缓存。"""
+        removed = False
         for s in slots:
             self._mtp_slot_hidden.pop(s, None)
-            self._mtp_slot_next_tok.pop(s, None)
+            if s in self._mtp_slot_next_tok:
+                self._mtp_slot_next_tok.pop(s, None)
+                removed = True
+        if removed:
+            self._mtp_global_write_epoch += 1
 
     def _prepare_forward_batch(
         self,
@@ -123,7 +205,9 @@ class ModelRunner:
         for req in batch_reqs:
             assert req.req_pool_idx is not None
             ext_len = len(req.cur_chunk_tokens)
-            assert ext_len > 0 and ext_len == len(req.out_cache_loc)
+            assert ext_len == len(req.out_cache_loc)
+            if ext_len == 0:
+                continue
 
             req_pool_indices.append(req.req_pool_idx)
             seq_lens.append(req.cur_seq_len)
@@ -145,32 +229,37 @@ class ModelRunner:
         )
 
         # 增量同步常驻设备的 req_to_token_tensor，避免每步全量重建 [max_reqs, max_context_len]
-        loc_offset = 0
         for req in batch_reqs:
             assert req.req_pool_idx is not None
             r_idx = req.req_pool_idx
-            ext_len = len(req.cur_chunk_tokens)
             synced_len = self._req_synced_lens[r_idx]
             if dirty_from is not None and dirty_from[r_idx] < synced_len:
                 synced_len = dirty_from[r_idx]
+                self._mtp_req_checked_epoch[r_idx] = -1
+                self._mtp_req_verified_len[r_idx] = min(
+                    self._mtp_req_verified_len[r_idx], synced_len
+                )
             if synced_len < req.cur_start_pos:
                 prefix_slice = req_to_token_table[r_idx][synced_len : req.cur_start_pos]
                 self.req_to_token_tensor[r_idx, synced_len : req.cur_start_pos] = (
                     torch.tensor(prefix_slice, dtype=torch.long, device=self.device)
                 )
             self.req_to_token_tensor[r_idx, req.cur_start_pos : req.cur_seq_len] = (
-                out_cache_loc_tensor[loc_offset : loc_offset + ext_len]
+                torch.tensor(
+                    req_to_token_table[r_idx][req.cur_start_pos : req.cur_seq_len],
+                    dtype=torch.long,
+                    device=self.device,
+                )
             )
             self._req_synced_lens[r_idx] = req.cur_seq_len
             if dirty_from is not None:
                 dirty_from[r_idx] = req.cur_seq_len
-            loc_offset += ext_len
 
         extend_lens_tensor = torch.tensor(
             extend_lens, dtype=torch.long, device=self.device
         )
         forward_batch = ForwardBatch(
-            batch_size=len(batch_reqs),
+            batch_size=len(req_pool_indices),
             req_pool_indices=torch.tensor(
                 req_pool_indices, dtype=torch.long, device=self.device
             ),
@@ -179,7 +268,9 @@ class ModelRunner:
             extend_lens=extend_lens,
             out_cache_loc=out_cache_loc_tensor,
             req_to_token=self.req_to_token_tensor,
-            is_prefill=any(not r.is_prefilled for r in batch_reqs),
+            is_prefill=any(
+                not r.is_prefilled and len(r.cur_chunk_tokens) > 0 for r in batch_reqs
+            ),
             max_seq_len=max(seq_lens) if seq_lens else 0,
             max_extend_len=max(extend_lens) if extend_lens else 0,
             extend_lens_tensor=extend_lens_tensor,
@@ -202,23 +293,71 @@ class ModelRunner:
             batch_reqs, req_to_token_table, dirty_from
         )
 
-        # 1. 模型前向计算: [batch_size, vocab_size]
-        logits = self.model(
-            input_ids=input_ids_tensor,
-            positions=positions_tensor,
-            cache_pool=self.cache_pool,
-            forward_batch=forward_batch,
-        )
+        # 仅对真正需要采样的请求（已完成 Prefill 或本步完成末段 Prefill）计算 Logits，跳过中间 Prefill 分块
+        logits_indices_list: List[int] = []
+        req_logit_slices: List[Tuple[int, int]] = []
+        tok_offset = 0
+        for req in batch_reqs:
+            ext_len = len(req.cur_chunk_tokens)
+            start_l = len(logits_indices_list)
+            if ext_len == 0 or (not req.is_prefilled and not req.is_prefill_complete):
+                req_logit_slices.append((start_l, start_l))
+            else:
+                logits_indices_list.append(tok_offset + ext_len - 1)
+                req_logit_slices.append((start_l, start_l + 1))
+            tok_offset += ext_len
 
-        # 2. 逐请求采样
-        sampled_tokens = self._sample(logits, batch_reqs)
+        if forward_batch.batch_size > 0:
+            logits_indices_tensor = torch.tensor(
+                logits_indices_list, dtype=torch.long, device=self.device
+            )
+            selected_logits = self.model(
+                input_ids=input_ids_tensor,
+                positions=positions_tensor,
+                cache_pool=self.cache_pool,
+                forward_batch=forward_batch,
+                logits_indices=logits_indices_tensor,
+            )
+            main_all_hidden = self.model._last_hidden_states
+            assert main_all_hidden is not None
+        else:
+            selected_logits = torch.empty(
+                (0, self.config.vocab_size), dtype=self.dtype, device=self.device
+            )
+            main_all_hidden = torch.empty(
+                (0, self.config.hidden_size), dtype=self.dtype, device=self.device
+            )
 
-        # 3. 若启用了 MTP，仅对已完成 Prefill（真正产出采样 Token）的请求生成投机草稿 Token
+        sampled_tokens: List[int] = []
+        offset = 0
+        for req, (l_start, l_end) in zip(batch_reqs, req_logit_slices):
+            assert req.req_pool_idx is not None
+            r_idx = req.req_pool_idx
+            ext_len = len(req.cur_chunk_tokens)
+            if ext_len == 0:
+                saved_hid = self.state_pool.working_last_hidden[r_idx]
+                assert saved_hid is not None
+                cached_logits = self.model.lm_head(self.model.norm(saved_hid))
+                sampled_tokens.append(self._sample_one(cached_logits[0], req))
+                continue
+
+            req_hidden = main_all_hidden[offset : offset + ext_len]
+            offset += ext_len
+            self.state_pool.working_last_hidden[r_idx] = (
+                req_hidden[-1:].detach().clone()
+            )
+            if l_start == l_end:
+                sampled_tokens.append(-1)
+            else:
+                sampled_tokens.append(self._sample_one(selected_logits[l_start], req))
+
+        # 若启用了 MTP，仅对已完成 Prefill（真正产出采样 Token）的请求生成投机草稿 Token
         if self.enable_mtp and self.mtp_cache_pool is not None:
             self.last_mtp_draft_tokens = self.propose_mtp_draft_tokens(
                 batch_reqs=batch_reqs,
                 sampled_token_ids=sampled_tokens,
                 forward_batch=forward_batch,
+                req_to_token_table=req_to_token_table,
             )
 
         return sampled_tokens
@@ -256,26 +395,80 @@ class ModelRunner:
             batch_reqs, req_to_token_table, dirty_from
         )
 
-        # 2. 模型前向计算全部位置 Logits: [num_tokens, vocab_size]
-        all_logits = self.model(
-            input_ids=input_ids_tensor,
-            positions=positions_tensor,
-            cache_pool=self.cache_pool,
-            forward_batch=forward_batch,
-            return_all_logits=True,
-        )
-        main_all_hidden = self.model._last_hidden_states
-        assert main_all_hidden is not None
+        # 2. 仅对需要采样的位置计算 Logits（避免全量 num_tokens * vocab_size 开销）：
+        #    - MTP verify 请求：2 个位置
+        #    - 中间 Prefill 分块：0 个位置（无需采样）
+        #    - 末段 Prefill / 普通 Decode：最后 1 个位置
+        logits_indices_list: List[int] = []
+        req_logit_slices: List[Tuple[int, int]] = []
+        tok_offset = 0
+        for req in batch_reqs:
+            ext_len = len(req.cur_chunk_tokens)
+            start_l = len(logits_indices_list)
+            if ext_len == 0:
+                req_logit_slices.append((start_l, start_l))
+            elif req.cur_is_mtp_verify:
+                logits_indices_list.extend([tok_offset, tok_offset + 1])
+                req_logit_slices.append((start_l, start_l + 2))
+            elif not req.is_prefilled and not req.is_prefill_complete:
+                req_logit_slices.append((start_l, start_l))
+            else:
+                logits_indices_list.append(tok_offset + ext_len - 1)
+                req_logit_slices.append((start_l, start_l + 1))
+            tok_offset += ext_len
+
+        if forward_batch.batch_size > 0:
+            logits_indices_tensor = torch.tensor(
+                logits_indices_list, dtype=torch.long, device=self.device
+            )
+            selected_logits = self.model(
+                input_ids=input_ids_tensor,
+                positions=positions_tensor,
+                cache_pool=self.cache_pool,
+                forward_batch=forward_batch,
+                logits_indices=logits_indices_tensor,
+            )
+            main_all_hidden = self.model._last_hidden_states
+            assert main_all_hidden is not None
+        else:
+            selected_logits = torch.empty(
+                (0, self.config.vocab_size), dtype=self.dtype, device=self.device
+            )
+            main_all_hidden = torch.empty(
+                (0, self.config.hidden_size), dtype=self.dtype, device=self.device
+            )
 
         accepted_per_req: List[List[int]] = []
         mtp_drafts: List[int] = []
         offset = 0
 
-        for req in batch_reqs:
+        for req, (l_start, l_end) in zip(batch_reqs, req_logit_slices):
             assert req.req_pool_idx is not None
             r_idx = req.req_pool_idx
             ext_len = len(req.cur_chunk_tokens)
-            req_logits = all_logits[offset : offset + ext_len]
+            if ext_len == 0:
+                saved_hid = self.state_pool.working_last_hidden[r_idx]
+                assert saved_hid is not None
+                cached_logits = self.model.lm_head(self.model.norm(saved_hid))
+                tok_0 = self._sample_one(cached_logits[0], req)
+                accepted_per_req.append([tok_0])
+                last_pos = req.cur_seq_len - 1
+                next_draft = self._run_mtp_for_req(
+                    req_idx=r_idx,
+                    req=req,
+                    main_hidden=saved_hid,
+                    next_tokens=[tok_0],
+                    start_pos=last_pos,
+                    out_locs=[req_to_token_table[r_idx][last_pos]],
+                    propose_draft=True,
+                    req_to_token_table=req_to_token_table,
+                )
+                assert next_draft is not None
+                req.pending_draft_token = next_draft
+                mtp_drafts.append(next_draft)
+                continue
+
+            req_logits = selected_logits[l_start:l_end]
             req_hidden = main_all_hidden[offset : offset + ext_len]
             offset += ext_len
 
@@ -283,11 +476,15 @@ class ModelRunner:
                 assert ext_len == 2 and req.pending_draft_token is not None
                 draft_tok = req.pending_draft_token
                 target_1 = self._sample_one(req_logits[0], req)
-                stops_on_first = (
-                    req.eos_token_id is not None and target_1 == req.eos_token_id
-                ) or (len(req.output_ids) + 1 >= req.max_new_tokens)
+                stops_on_first = req.is_stop_token(target_1) or (
+                    len(req.output_ids) + 1 >= req.max_new_tokens
+                )
 
                 if target_1 == draft_tok and not stops_on_first:
+                    saved_linear_states.pop(r_idx, None)
+                    self.state_pool.working_last_hidden[r_idx] = (
+                        req_hidden[-1:].detach().clone()
+                    )
                     bonus_2 = self._sample_one(req_logits[1], req)
                     accepted_per_req.append([target_1, bonus_2])
                     # 两个 Token 均有效：将 [draft_tok, bonus_2] 喂给 MTP 填充缓冲并生成下一草稿
@@ -297,8 +494,11 @@ class ModelRunner:
                         main_hidden=req_hidden,
                         next_tokens=[draft_tok, bonus_2],
                         start_pos=req.cur_start_pos,
-                        out_locs=req.out_cache_loc,
+                        out_locs=req_to_token_table[r_idx][
+                            req.cur_start_pos : req.cur_seq_len
+                        ],
                         propose_draft=True,
+                        req_to_token_table=req_to_token_table,
                     )
                     assert next_draft is not None
                     req.pending_draft_token = next_draft
@@ -314,9 +514,10 @@ class ModelRunner:
                     self.invalidate_req_synced_len(r_idx, req.cur_start_pos + 1)
                     self.req_to_token_tensor[r_idx, req.cur_start_pos + 1] = -1
 
-                    saved_conv, saved_ssm = saved_linear_states[r_idx]
+                    saved_conv, saved_ssm = saved_linear_states.pop(r_idx)
                     self.cache_pool.conv_state[:, r_idx].copy_(saved_conv)
                     self.cache_pool.ssm_state[:, r_idx].copy_(saved_ssm)
+                    del saved_conv, saved_ssm
 
                     # 用真实有效的第 1 个 Token 重算 1 步以恢复准确的线性状态与隐状态
                     single_batch = ForwardBatch(
@@ -354,9 +555,25 @@ class ModelRunner:
                         ),
                         cache_pool=self.cache_pool,
                         forward_batch=single_batch,
+                        logits_indices=torch.empty(
+                            0, dtype=torch.long, device=self.device
+                        ),
                     )
                     assert self.model._last_token_hidden_states is not None
+                    self.state_pool.working_last_hidden[r_idx] = (
+                        self.model._last_token_hidden_states.detach().clone()
+                    )
                     if stops_on_first:
+                        self._run_mtp_for_req(
+                            req_idx=r_idx,
+                            req=req,
+                            main_hidden=self.model._last_token_hidden_states,
+                            next_tokens=[target_1],
+                            start_pos=req.cur_start_pos,
+                            out_locs=[req.out_cache_loc[0]],
+                            propose_draft=False,
+                            req_to_token_table=req_to_token_table,
+                        )
                         req.pending_draft_token = None
                     else:
                         next_draft = self._run_mtp_for_req(
@@ -367,48 +584,61 @@ class ModelRunner:
                             start_pos=req.cur_start_pos,
                             out_locs=[req.out_cache_loc[0]],
                             propose_draft=True,
+                            req_to_token_table=req_to_token_table,
                         )
                         assert next_draft is not None
                         req.pending_draft_token = next_draft
                         mtp_drafts.append(next_draft)
+            elif not req.is_prefilled and not req.is_prefill_complete:
+                # 中间 Prefill 分块：无需采样 Logits，使用已知的下一分块 Prompt Token 预填充 mtp_cache_pool
+                self.state_pool.working_last_hidden[r_idx] = (
+                    req_hidden[-1:].detach().clone()
+                )
+                accepted_per_req.append([])
+                shifted_next = req.prompt_ids[
+                    req.cur_start_pos + 1 : req.cur_seq_len + 1
+                ]
+                self._run_mtp_for_req(
+                    req_idx=r_idx,
+                    req=req,
+                    main_hidden=req_hidden,
+                    next_tokens=shifted_next,
+                    start_pos=req.cur_start_pos,
+                    out_locs=req_to_token_table[r_idx][
+                        req.cur_start_pos : req.cur_seq_len
+                    ],
+                    propose_draft=False,
+                    req_to_token_table=req_to_token_table,
+                )
+                req.pending_draft_token = None
             else:
-                tok_0 = self._sample_one(req_logits[-1], req)
+                self.state_pool.working_last_hidden[r_idx] = (
+                    req_hidden[-1:].detach().clone()
+                )
+                tok_0 = self._sample_one(req_logits[0], req)
                 accepted_per_req.append([tok_0])
-                if not req.is_prefilled and not req.is_prefill_complete:
-                    # 中间 Prefill 分块：使用已知的下一分块 Prompt Token 预填充 mtp_cache_pool
-                    shifted_next = req.prompt_ids[
-                        req.cur_start_pos + 1 : req.cur_seq_len + 1
-                    ]
-                    self._run_mtp_for_req(
-                        req_idx=r_idx,
-                        req=req,
-                        main_hidden=req_hidden,
-                        next_tokens=shifted_next,
-                        start_pos=req.cur_start_pos,
-                        out_locs=req.out_cache_loc,
-                        propose_draft=False,
+                if not req.is_prefilled:
+                    shifted_next = (
+                        req.prompt_ids[req.cur_start_pos + 1 : req.cur_seq_len]
+                        + [tok_0]
                     )
-                    req.pending_draft_token = None
                 else:
-                    if not req.is_prefilled:
-                        shifted_next = (
-                            req.prompt_ids[req.cur_start_pos + 1 : req.cur_seq_len]
-                            + [tok_0]
-                        )
-                    else:
-                        shifted_next = [tok_0]
-                    next_draft = self._run_mtp_for_req(
-                        req_idx=r_idx,
-                        req=req,
-                        main_hidden=req_hidden,
-                        next_tokens=shifted_next,
-                        start_pos=req.cur_start_pos,
-                        out_locs=req.out_cache_loc,
-                        propose_draft=True,
-                    )
-                    assert next_draft is not None
-                    req.pending_draft_token = next_draft
-                    mtp_drafts.append(next_draft)
+                    shifted_next = [tok_0]
+                next_draft = self._run_mtp_for_req(
+                    req_idx=r_idx,
+                    req=req,
+                    main_hidden=req_hidden,
+                    next_tokens=shifted_next,
+                    start_pos=req.cur_start_pos,
+                    out_locs=req_to_token_table[r_idx][
+                        req.cur_start_pos : req.cur_seq_len
+                    ],
+                    propose_draft=True,
+                    req_to_token_table=req_to_token_table,
+                )
+                assert next_draft is not None
+                req.pending_draft_token = next_draft
+                mtp_drafts.append(next_draft)
 
         self.last_mtp_draft_tokens = mtp_drafts
         return accepted_per_req
@@ -422,15 +652,23 @@ class ModelRunner:
         start_pos: int,
         out_locs: List[int],
         propose_draft: bool,
+        req_to_token_table: List[List[int]],
     ) -> Optional[int]:
         """在专属 `mtp_cache_pool` 中为单个请求前向填充位置 KV 并可选采样下一草稿 Token。"""
         assert self.mtp_cache_pool is not None
-        # 若当前请求存在前置前缀 (start_pos > 0)，扫描前缀中的所有位置 [0, start_pos)，
-        # 检查是否有任何分支分叉点槽位在 mtp_cache_pool 中被其它并发分支覆写成了不同的 next_token；
-        # 若不一致则按位置顺序刷新该槽位的 MTP KV，保证并发共享前缀下所有请求的 MTP 上下文精确一致
-        if start_pos > 0 and req.cur_chunk_tokens:
+        # 仅当本请求上次校验后存在其它请求对共享槽位的覆写（写入版本号变化）或前缀推进时，
+        # 从 CPU 侧 req_to_token_table 扫描 [0, start_pos) 校准分叉槽位（零 GPU->CPU 同步）
+        need_prefix_scan = (
+            start_pos > 0
+            and bool(req.cur_chunk_tokens)
+            and (
+                self._mtp_req_checked_epoch[req_idx] != self._mtp_global_write_epoch
+                or self._mtp_req_verified_len[req_idx] < start_pos
+            )
+        )
+        if need_prefix_scan:
             full_seq = req.full_token_ids
-            prefix_slots = self.req_to_token_tensor[req_idx, :start_pos].tolist()
+            prefix_slots = req_to_token_table[req_idx][:start_pos]
             for prev_pos, prev_slot in enumerate(prefix_slots):
                 actual_next = full_seq[prev_pos + 1]
                 if (
@@ -472,15 +710,30 @@ class ModelRunner:
                         mtp_cache_pool=self.mtp_cache_pool,
                         forward_batch=fix_batch,
                         main_hidden_states=self._mtp_slot_hidden[prev_slot],
+                        return_logits=False,
                     )
                     self._mtp_slot_next_tok[prev_slot] = actual_next
+                    self._mtp_global_write_epoch += 1
 
         ext_len = len(next_tokens)
         for i, (slot, n_tok) in enumerate(zip(out_locs, next_tokens)):
-            self._mtp_slot_hidden[slot] = main_hidden[i : i + 1].detach().clone()
+            prev_tok = self._mtp_slot_next_tok.get(slot)
+            if prev_tok is not None and prev_tok != n_tok:
+                self._mtp_global_write_epoch += 1
+            if (
+                self._mtp_hidden_buffer is not None
+                and 0 <= slot < self._mtp_hidden_buffer.shape[0]
+            ):
+                self._mtp_hidden_buffer[slot].copy_(main_hidden[i])
+                self._mtp_slot_hidden[slot] = self._mtp_hidden_buffer[slot : slot + 1]
+            else:
+                self._mtp_slot_hidden[slot] = main_hidden[i : i + 1].detach().clone()
             self._mtp_slot_next_tok[slot] = n_tok
 
         end_pos = start_pos + ext_len
+        self._mtp_req_checked_epoch[req_idx] = self._mtp_global_write_epoch
+        self._mtp_req_verified_len[req_idx] = end_pos
+
         mtp_batch = ForwardBatch(
             batch_size=1,
             req_pool_indices=torch.tensor(
@@ -511,6 +764,7 @@ class ModelRunner:
             mtp_cache_pool=self.mtp_cache_pool,
             forward_batch=mtp_batch,
             main_hidden_states=main_hidden,
+            return_logits=propose_draft,
         )
         if not propose_draft:
             return None
@@ -522,11 +776,18 @@ class ModelRunner:
         batch_reqs: List[Request],
         sampled_token_ids: List[int],
         forward_batch: ForwardBatch,
+        req_to_token_table: List[List[int]],
     ) -> List[int]:
         """使用 MTP 预测头与专属 `mtp_cache_pool` 填充每个请求当前片段的 MTP KV，并对已完成 Prefill 的请求预测投机草稿 Token。"""
         assert self.mtp_cache_pool is not None
-        assert self.model._last_hidden_states is not None
-        main_all_hidden = self.model._last_hidden_states
+        main_all_hidden = (
+            self.model._last_hidden_states
+            if forward_batch.batch_size > 0
+            else torch.empty(
+                (0, self.config.hidden_size), dtype=self.dtype, device=self.device
+            )
+        )
+        assert main_all_hidden is not None
 
         drafts: List[int] = []
         offset = 0
@@ -534,8 +795,29 @@ class ModelRunner:
             assert req.req_pool_idx is not None
             r_idx = req.req_pool_idx
             ext_len = len(req.cur_chunk_tokens)
+            if ext_len == 0:
+                saved_hid = self.state_pool.working_last_hidden[r_idx]
+                assert saved_hid is not None
+                last_pos = req.cur_seq_len - 1
+                next_draft = self._run_mtp_for_req(
+                    req_idx=r_idx,
+                    req=req,
+                    main_hidden=saved_hid,
+                    next_tokens=[tok_0],
+                    start_pos=last_pos,
+                    out_locs=[req_to_token_table[r_idx][last_pos]],
+                    propose_draft=True,
+                    req_to_token_table=req_to_token_table,
+                )
+                assert next_draft is not None
+                req.pending_draft_token = next_draft
+                drafts.append(next_draft)
+                continue
             req_hidden = main_all_hidden[offset : offset + ext_len]
             offset += ext_len
+            real_out_locs = req_to_token_table[r_idx][
+                req.cur_start_pos : req.cur_seq_len
+            ]
 
             if not req.is_prefilled and not req.is_prefill_complete:
                 shifted_next = req.prompt_ids[
@@ -547,9 +829,11 @@ class ModelRunner:
                     main_hidden=req_hidden,
                     next_tokens=shifted_next,
                     start_pos=req.cur_start_pos,
-                    out_locs=req.out_cache_loc,
+                    out_locs=real_out_locs,
                     propose_draft=False,
+                    req_to_token_table=req_to_token_table,
                 )
+                req.pending_draft_token = None
             else:
                 if not req.is_prefilled:
                     shifted_next = (
@@ -564,18 +848,47 @@ class ModelRunner:
                     main_hidden=req_hidden,
                     next_tokens=shifted_next,
                     start_pos=req.cur_start_pos,
-                    out_locs=req.out_cache_loc,
+                    out_locs=real_out_locs,
                     propose_draft=True,
+                    req_to_token_table=req_to_token_table,
                 )
                 assert next_draft is not None
+                req.pending_draft_token = next_draft
                 drafts.append(next_draft)
         return drafts
 
-    def _sample_one(self, req_logits: torch.Tensor, req: Request) -> int:
+    def _broadcast_token_id(self, token_id: int) -> int:
+        if self.tp_size <= 1 or not (dist.is_available() and dist.is_initialized()):
+            return token_id
+        bcast_dev = (
+            self.device
+            if (self.tp_backend == "nccl" and str(self.device).startswith("cuda"))
+            else "cpu"
+        )
+        tok_tensor = torch.tensor([token_id], dtype=torch.long, device=bcast_dev)
+        dist.broadcast(tok_tensor, src=0, group=self.tp_group)
+        return int(tok_tensor.item())
+
+    def _sample_one_local(self, req_logits: torch.Tensor, req: Request) -> int:
         if req.temperature <= 1e-5:
             return int(torch.argmax(req_logits, dim=-1).item())
-        probs = torch.softmax(req_logits / req.temperature, dim=-1)
+        scaled = req_logits.float() / req.temperature
+        if 0.0 < req.top_p < 1.0:
+            sorted_logits, sorted_indices = torch.sort(scaled, descending=True)
+            sorted_probs = torch.softmax(sorted_logits, dim=-1)
+            cumulative_probs = torch.cumsum(sorted_probs, dim=-1)
+            sorted_remove = (cumulative_probs - sorted_probs) >= req.top_p
+            sorted_probs = sorted_probs.masked_fill(sorted_remove, 0.0)
+            sampled_pos = int(torch.multinomial(sorted_probs, num_samples=1).item())
+            return int(sorted_indices[sampled_pos].item())
+        probs = torch.softmax(scaled, dim=-1)
         return int(torch.multinomial(probs, num_samples=1).item())
+
+    def _sample_one(self, req_logits: torch.Tensor, req: Request) -> int:
+        if self.tp_size > 1 and dist.is_available() and dist.is_initialized():
+            tok = self._sample_one_local(req_logits, req) if self.tp_rank == 0 else 0
+            return self._broadcast_token_id(tok)
+        return self._sample_one_local(req_logits, req)
 
     def _sample(self, logits: torch.Tensor, batch_reqs: List[Request]) -> List[int]:
         return [self._sample_one(logits[i], req) for i, req in enumerate(batch_reqs)]

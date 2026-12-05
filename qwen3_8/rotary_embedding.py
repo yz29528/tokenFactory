@@ -1,4 +1,4 @@
-from typing import List, Optional
+from typing import List, Optional, Union
 import torch
 import torch.nn as nn
 
@@ -36,6 +36,38 @@ class PartialRotaryEmbedding(nn.Module):
         )
         self.register_buffer("inv_freq", inv_freq, persistent=False)
 
+    def reset_inv_freq(
+        self, device: Optional[Union[str, torch.device]] = None
+    ) -> None:
+        """在目标设备上以 float32 重新构造非持久化的 RoPE `inv_freq` 缓冲区（用于 meta 设备物化）。"""
+        target_device = (
+            self.inv_freq.device if device is None else torch.device(device)
+        )
+        if target_device.type == "meta":
+            return
+        inv_freq = 1.0 / (
+            self.rope_theta
+            ** (
+                torch.arange(
+                    0, self.rotary_dim, 2, dtype=torch.float32, device=target_device
+                )
+                / self.rotary_dim
+            )
+        )
+        self.register_buffer("inv_freq", inv_freq, persistent=False)
+
+    def _apply(self, fn):
+        """保持 inv_freq 始终为 float32，防止 model.to(dtype=bfloat16) 导致旋转频率精度退化。"""
+        saved_inv_freq = self.inv_freq.data
+        super()._apply(fn)
+        if saved_inv_freq.is_meta and not self.inv_freq.is_meta:
+            self.reset_inv_freq(self.inv_freq.device)
+        else:
+            self.inv_freq.data = saved_inv_freq.to(
+                device=self.inv_freq.device, dtype=torch.float32
+            )
+        return self
+
     @staticmethod
     def _rotate_half(x: torch.Tensor) -> torch.Tensor:
         half = x.shape[-1] // 2
@@ -46,12 +78,13 @@ class PartialRotaryEmbedding(nn.Module):
     def _compute_cos_sin(
         self, positions: torch.Tensor, dtype: torch.dtype
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        inv_freq_fp32 = self.inv_freq.float()
         # 若输入为一维文本位置 [num_tokens]
         if positions.ndim == 1:
-            freqs = torch.outer(positions.float(), self.inv_freq)  # [num_tokens, rotary_dim // 2]
+            freqs = torch.outer(positions.float(), inv_freq_fp32)  # [num_tokens, rotary_dim // 2]
         else:
             # 三维 M-RoPE 位置 [3, num_tokens]，按 mrope_section [11, 11, 10] (共 32 对频率 = 64 维) 组合
-            freqs_3d = torch.einsum("cn,d->cnd", positions.float(), self.inv_freq)
+            freqs_3d = torch.einsum("cn,d->cnd", positions.float(), inv_freq_fp32)
             if self.mrope_interleaved:
                 # 交错式 M-RoPE
                 freqs = freqs_3d[0].clone()
@@ -59,10 +92,17 @@ class PartialRotaryEmbedding(nn.Module):
                     limit = self.mrope_section[dim_idx] * 3
                     freqs[:, dim_idx:limit:3] = freqs_3d[dim_idx, :, dim_idx:limit:3]
             else:
+                half_dim = freqs_3d.shape[-1]
+                sections = list(self.mrope_section)
+                if sum(sections) != half_dim:
+                    total = max(1, sum(sections))
+                    scaled = [max(1, (s * half_dim) // total) for s in sections[:-1]]
+                    scaled.append(max(0, half_dim - sum(scaled)))
+                    sections = scaled
                 chunks = [
                     chunk[idx]
                     for idx, chunk in enumerate(
-                        freqs_3d.split(self.mrope_section, dim=-1)
+                        freqs_3d.split(sections, dim=-1)
                     )
                 ]
                 freqs = torch.cat(chunks, dim=-1)

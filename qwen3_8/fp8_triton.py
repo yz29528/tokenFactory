@@ -98,9 +98,11 @@ if HAS_TRITON:
         tl.store(c_ptrs, acc.to(c_ptr.dtype.element_ty), mask=c_mask)
 
 
-def can_use_triton_fp8_gemm(x: torch.Tensor) -> bool:
-    """检查当前环境与设备是否支持 Triton Block-FP8 GEMM (SM89+ CUDA 且已安装 triton)。"""
+def can_use_triton_fp8_gemm(x: torch.Tensor, block_w: int = 128) -> bool:
+    """检查当前环境与设备是否支持 Triton Block-FP8 GEMM (SM89+ CUDA、已安装 triton 且 block_w >= 16 并为 16 的倍数)。"""
     if not (HAS_TRITON and x.is_cuda and hasattr(torch, "float8_e4m3fn")):
+        return False
+    if block_w < 16 or block_w % 16 != 0:
         return False
     major, minor = torch.cuda.get_device_capability(x.device)
     return (major, minor) >= (8, 9)
@@ -131,8 +133,8 @@ def triton_block_fp8_linear(
 
     if weight_scale_inv is None:
         w_scale = torch.ones((1, 1), dtype=torch.float32, device=x.device)
-        eff_block_h = out_features
-        eff_block_w = in_features
+        eff_block_h = max(out_features, 64)
+        eff_block_w = max(in_features, 64)
     else:
         w_scale = weight_scale_inv.contiguous().to(torch.float32)
         eff_block_h = block_h

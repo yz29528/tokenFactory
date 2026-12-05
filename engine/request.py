@@ -17,15 +17,22 @@ class Request:
         max_new_tokens: int = 16,
         eos_token_id: Optional[int] = None,
         temperature: float = 0.0,
+        top_p: float = 1.0,
+        stop_token_ids: Optional[List[int]] = None,
     ):
         self.req_id = req_id
         self.prompt_text = prompt_text
         self.prompt_ids: List[int] = list(prompt_ids)
         self.output_ids: List[int] = []
+        self.preempted_output_ids: List[int] = []
 
         self.max_new_tokens = max_new_tokens
         self.eos_token_id = eos_token_id
+        self.stop_token_ids: set[int] = set(stop_token_ids or ())
+        if eos_token_id is not None:
+            self.stop_token_ids.add(eos_token_id)
         self.temperature = temperature
+        self.top_p = top_p
 
         # 显存池与 RadixCache 关联状态
         self.req_pool_idx: Optional[int] = None
@@ -76,16 +83,27 @@ class Request:
         # Decode 阶段最新采样出的最后一个 output token 尚未经过下一轮前向计算 KV
         return len(self.prompt_ids) + max(0, len(self.output_ids) - 1)
 
+    def is_stop_token(self, token_id: int) -> bool:
+        """判断给定 Token ID 是否命中任何停止标记 (`eos_token_id` 或额外 `stop_token_ids`)。"""
+        return token_id in self.stop_token_ids
+
     def is_finished(self) -> bool:
-        """判断是否满足停止条件（达到 max_new_tokens 或命中 eos_token_id）。"""
+        """判断是否满足停止条件（达到 max_new_tokens 或命中停止 Token）。"""
         if not self.is_prefilled:
             return False
         if len(self.output_ids) >= self.max_new_tokens:
             return True
-        if (
-            self.eos_token_id is not None
-            and self.output_ids
-            and self.output_ids[-1] == self.eos_token_id
-        ):
+        if self.output_ids and self.is_stop_token(self.output_ids[-1]):
             return True
         return False
+
+    @property
+    def finish_reason(self) -> Optional[str]:
+        """返回请求停止原因：命中停止 Token 为 `'stop'`，达到 `max_new_tokens` 为 `'length'`，未结束为 `None`。"""
+        if not self.is_prefilled:
+            return None
+        if self.output_ids and self.is_stop_token(self.output_ids[-1]):
+            return "stop"
+        if len(self.output_ids) >= self.max_new_tokens:
+            return "length"
+        return None

@@ -1,5 +1,6 @@
 from .detokenizer_manager import DetokenizerManager
 from .ipc_messages import (
+    AbortReqInput,
     BatchStrOut,
     BatchTokenIDOut,
     ShutdownSignal,
@@ -11,6 +12,7 @@ from .scheduler import Scheduler
 from .tokenizer_manager import TokenizerManager
 
 __all__ = [
+    "AbortReqInput",
     "TokenizedReqInput",
     "BatchTokenIDOut",
     "BatchStrOut",

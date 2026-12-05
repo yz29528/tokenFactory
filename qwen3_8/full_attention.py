@@ -10,6 +10,18 @@ from .rms_norm import Qwen3_8RMSNorm
 from .rotary_embedding import PartialRotaryEmbedding
 
 
+def _check_sdpa_supports_gqa() -> bool:
+    try:
+        dummy = torch.empty((1, 1, 1, 1), dtype=torch.float32)
+        F.scaled_dot_product_attention(dummy, dummy, dummy, enable_gqa=True)
+        return True
+    except TypeError:
+        return False
+
+
+_SDPA_SUPPORTS_GQA = _check_sdpa_supports_gqa()
+
+
 class Qwen3_8FullAttention(nn.Module):
     """
     Qwen 3.8 27B 的标准全局注意力层 (`self_attn`，每 4 层出现 1 次，共 16 层)。
@@ -17,7 +29,7 @@ class Qwen3_8FullAttention(nn.Module):
     1. 前段（列并行）：
        - `q_proj`, `k_proj`, `v_proj` 均采用 `ColumnParallelFP8Linear`，按 Head 维度切分到各 TP Rank。
     2. 中段（各卡本地独立计算，0 跨卡通信）：
-       - `q_norm`, `k_norm` (每个 Head 内部 256 维归一化)、`Partial RoPE`、本地 KV 池分片读写、SDPA 注意力及 `SiLU(gate)` 门控。
+       - `q_norm`, `k_norm` (每个 Head 内部 256 维归一化)、`Partial RoPE`、本地 KV 池分片读写、SDPA 注意力及 `sigmoid(gate)` 门控。
     3. 后段（行并行 + 1 次 AllReduce）：
        - `o_proj` 采用 `RowParallelFP8Linear`，沿输入 Head 维切分并在末尾执行单次 `AllReduce`。
     """
@@ -148,14 +160,14 @@ class Qwen3_8FullAttention(nn.Module):
         layer_k_buffer[forward_batch.out_cache_loc] = k
         layer_v_buffer[forward_batch.out_cache_loc] = v
 
-        # 4. 本地 Head 分片执行 SDPA 注意力与 Swish 门控 (0 通信)
+        # 4. 本地 Head 分片执行 SDPA 注意力与 Sigmoid 门控 (0 通信)
         attn_output = self._slot_based_attention(
             q, layer_k_buffer, layer_v_buffer, forward_batch
         )
         attn_output = attn_output.reshape(num_tokens, self.num_heads * self.head_dim)
 
         if gate is not None:
-            attn_output = attn_output * F.silu(gate)
+            attn_output = attn_output * torch.sigmoid(gate)
 
         # 5. 行并行 o_proj (内部执行单次 AllReduce)
         return self.o_proj(attn_output)
@@ -175,6 +187,11 @@ class Qwen3_8FullAttention(nn.Module):
         max_seq_len = batch.max_seq_len
         max_ext_len = batch.max_extend_len
 
+        use_gqa = _SDPA_SUPPORTS_GQA and self.num_queries_per_kv > 1
+        sdpa_kwargs: dict = {"scale": self.scaling}
+        if use_gqa:
+            sdpa_kwargs["enable_gqa"] = True
+
         # 单请求快速路径（零 Padding）
         if bsz == 1:
             req_idx = (
@@ -188,7 +205,7 @@ class Qwen3_8FullAttention(nn.Module):
             kv_slots = batch.req_to_token[req_idx, :seq_len]
             k_i = layer_k_buffer[kv_slots]
             v_i = layer_v_buffer[kv_slots]
-            if self.num_queries_per_kv > 1:
+            if not use_gqa and self.num_queries_per_kv > 1:
                 k_i = torch.repeat_interleave(k_i, self.num_queries_per_kv, dim=1)
                 v_i = torch.repeat_interleave(v_i, self.num_queries_per_kv, dim=1)
 
@@ -196,20 +213,24 @@ class Qwen3_8FullAttention(nn.Module):
             k_sdpa = k_i.transpose(0, 1).unsqueeze(0)
             v_sdpa = v_i.transpose(0, 1).unsqueeze(0)
 
-            attn_mask = None
             if ext_len > 1:
-                q_pos = torch.arange(
-                    seq_len - ext_len, seq_len, device=q.device
-                ).unsqueeze(1)
-                k_pos = torch.arange(seq_len, device=q.device).unsqueeze(0)
-                mask_cond = q_pos >= k_pos
-                attn_mask = torch.zeros(
-                    (ext_len, seq_len), dtype=q.dtype, device=q.device
-                ).masked_fill(~mask_cond, float("-inf"))
-
-            out_i = F.scaled_dot_product_attention(
-                q_sdpa, k_sdpa, v_sdpa, attn_mask=attn_mask, scale=self.scaling
-            )
+                if ext_len == seq_len:
+                    out_i = F.scaled_dot_product_attention(
+                        q_sdpa, k_sdpa, v_sdpa, is_causal=True, **sdpa_kwargs
+                    )
+                else:
+                    q_pos = torch.arange(
+                        seq_len - ext_len, seq_len, device=q.device
+                    ).unsqueeze(1)
+                    k_pos = torch.arange(seq_len, device=q.device).unsqueeze(0)
+                    attn_mask = q_pos >= k_pos
+                    out_i = F.scaled_dot_product_attention(
+                        q_sdpa, k_sdpa, v_sdpa, attn_mask=attn_mask, **sdpa_kwargs
+                    )
+            else:
+                out_i = F.scaled_dot_product_attention(
+                    q_sdpa, k_sdpa, v_sdpa, **sdpa_kwargs
+                )
             return out_i.squeeze(0).transpose(0, 1)
 
         # 多请求批量收集 KV 槽位: [B, max_seq_len]
@@ -218,26 +239,24 @@ class Qwen3_8FullAttention(nn.Module):
         )
         k_batch = layer_k_buffer[batch_slots]
         v_batch = layer_v_buffer[batch_slots]
-        if self.num_queries_per_kv > 1:
+        if not use_gqa and self.num_queries_per_kv > 1:
             k_batch = torch.repeat_interleave(
                 k_batch, self.num_queries_per_kv, dim=2
             )
             v_batch = torch.repeat_interleave(
                 v_batch, self.num_queries_per_kv, dim=2
             )
-        k_sdpa = k_batch.transpose(1, 2)  # [B, num_heads, max_seq_len, head_dim]
-        v_sdpa = v_batch.transpose(1, 2)  # [B, num_heads, max_seq_len, head_dim]
+        k_sdpa = k_batch.transpose(1, 2)  # [B, num_kv_heads_or_heads, max_seq_len, head_dim]
+        v_sdpa = v_batch.transpose(1, 2)  # [B, num_kv_heads_or_heads, max_seq_len, head_dim]
 
         # 纯 Decode 批次快速路径 (所有请求 ext_len == 1)
         if max_ext_len == 1:
             q_sdpa = q.unsqueeze(2)  # [B, num_heads, 1, head_dim]
             k_pos = torch.arange(max_seq_len, device=q.device).unsqueeze(0)
             valid_k = k_pos < batch.seq_lens.unsqueeze(1)
-            attn_mask = torch.zeros(
-                (bsz, 1, 1, max_seq_len), dtype=q.dtype, device=q.device
-            ).masked_fill(~valid_k.unsqueeze(1).unsqueeze(2), float("-inf"))
+            attn_mask = valid_k.unsqueeze(1).unsqueeze(2)
             out_sdpa = F.scaled_dot_product_attention(
-                q_sdpa, k_sdpa, v_sdpa, attn_mask=attn_mask, scale=self.scaling
+                q_sdpa, k_sdpa, v_sdpa, attn_mask=attn_mask, **sdpa_kwargs
             )
             return out_sdpa.squeeze(2)
 
@@ -273,11 +292,7 @@ class Qwen3_8FullAttention(nn.Module):
         # 对无效 Padding Query 行开放第 0 列以避免全 -inf 导致 Softmax NaN
         mask_cond = torch.where(valid_q, causal_cond, k_pos == 0)
 
-        attn_mask = torch.zeros(
-            (bsz, 1, max_ext_len, max_seq_len), dtype=q.dtype, device=q.device
-        ).masked_fill(~mask_cond.unsqueeze(1), float("-inf"))
-
         out_sdpa = F.scaled_dot_product_attention(
-            q_sdpa, k_sdpa, v_sdpa, attn_mask=attn_mask, scale=self.scaling
+            q_sdpa, k_sdpa, v_sdpa, attn_mask=mask_cond.unsqueeze(1), **sdpa_kwargs
         )
         return out_sdpa.transpose(1, 2)[b_idx, t_idx]

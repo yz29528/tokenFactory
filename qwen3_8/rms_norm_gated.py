@@ -21,7 +21,7 @@ class Qwen3_8RMSNormGated(nn.Module):
         self.hidden_size = hidden_size
         self.eps = eps
         self.head_dim = head_dim
-        self.weight = nn.Parameter(torch.ones(hidden_size))
+        self.weight = nn.Parameter(torch.ones(hidden_size, dtype=torch.float32))
 
     def forward(self, x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
         orig_dtype = x.dtype
@@ -31,10 +31,18 @@ class Qwen3_8RMSNormGated(nn.Module):
             orig_shape = x_fp32.shape
             x_heads = x_fp32.view(*orig_shape[:-1], -1, self.head_dim)
             variance = x_heads.pow(2).mean(dim=-1, keepdim=True)
-            x_normed = (x_heads * torch.rsqrt(variance + self.eps)).view(orig_shape)
+            x_normed = x_heads * torch.rsqrt(variance + self.eps)
+            if self.weight.shape[0] == self.head_dim:
+                out = (self.weight.float() * x_normed).view(orig_shape) * F.silu(
+                    gate.float()
+                )
+            else:
+                out = (
+                    self.weight.float() * x_normed.view(orig_shape) * F.silu(gate.float())
+                )
         else:
             variance = x_fp32.pow(2).mean(dim=-1, keepdim=True)
             x_normed = x_fp32 * torch.rsqrt(variance + self.eps)
+            out = self.weight.float() * x_normed * F.silu(gate.float())
 
-        out = self.weight.float() * x_normed * F.silu(gate.float())
         return out.to(orig_dtype)

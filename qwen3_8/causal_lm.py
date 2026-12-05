@@ -1,14 +1,16 @@
-from typing import Callable, Optional
+from pathlib import Path
+from typing import Any, Callable, List, Mapping, Optional, Tuple, Union
 import torch
 import torch.nn as nn
 
 from .config import Qwen3_8Config
 from .decoder_layer import Qwen3_8DecoderLayer
 from .forward_batch import ForwardBatch
-from .fp8_linear import RowParallelFP8Linear
+from .fp8_linear import Qwen3_8FP8Linear, RowParallelFP8Linear, VALID_FP8_MODES
 from .hybrid_cache_pool import Qwen3_8HybridCachePool
 from .mtp import Qwen3_8MTPBlock
 from .rms_norm import Qwen3_8RMSNorm
+from .rotary_embedding import PartialRotaryEmbedding
 
 
 class Qwen3_8TextModel(nn.Module):
@@ -93,12 +95,56 @@ class Qwen3_8ForCausalLM(nn.Module):
             if isinstance(module, RowParallelFP8Linear):
                 module.all_reduce_fn = all_reduce_fn
 
+    def set_tp_group(self, tp_group: Optional[Any]) -> None:
+        """为模型内所有 `RowParallelFP8Linear` 设置分布式张量并行通信组 `tp_group`。"""
+        for module in self.modules():
+            if isinstance(module, RowParallelFP8Linear):
+                module.tp_group = tp_group
+
+    def set_fp8_mode(self, fp8_mode: str) -> None:
+        """统一更新所有 `Qwen3_8FP8Linear` 的 FP8 推理模式并按需清理常驻反量化缓存。"""
+        if fp8_mode not in VALID_FP8_MODES:
+            raise ValueError(
+                f"不支持的 fp8_mode='{fp8_mode}'，可选值: {VALID_FP8_MODES}"
+            )
+        for module in self.modules():
+            if isinstance(module, Qwen3_8FP8Linear):
+                module.fp8_mode = fp8_mode
+                if fp8_mode != "cache":
+                    module._cached_dequant_weight = None
+                    module._cached_dequant_meta = None
+
+    @torch.no_grad()
+    def dequantize_fp8_weights_inplace(self, target_dtype: torch.dtype) -> int:
+        """逐层将模型中的 `float8_e4m3fn` 线性权重反量化替换为 `target_dtype`，返回转换层数。"""
+        converted = 0
+        for module in self.modules():
+            if (
+                isinstance(module, Qwen3_8FP8Linear)
+                and hasattr(torch, "float8_e4m3fn")
+                and module.weight.dtype == torch.float8_e4m3fn
+            ):
+                module.dequantize_inplace(target_dtype)
+                converted += 1
+        return converted
+
+    def materialize_non_persistent_buffers(
+        self, device: Union[str, torch.device]
+    ) -> None:
+        """确保未保存在检查点中的非持久化缓冲区（如 `PartialRotaryEmbedding.inv_freq`）已物化到目标设备。"""
+        for module in self.modules():
+            if isinstance(module, PartialRotaryEmbedding):
+                module.reset_inv_freq(device)
+
     @torch.no_grad()
     def load_tp_from_full_model(self, full_model: "Qwen3_8ForCausalLM") -> None:
         """从单卡完整 `Qwen3_8ForCausalLM (tp_size=1)` 将各层权重按“先列并行、后行并行”规则切分加载到当前 `tp_rank`。"""
         self.embed_tokens.weight.copy_(full_model.embed_tokens.weight)
         self.norm.weight.copy_(full_model.norm.weight)
-        self.lm_head.weight.copy_(full_model.lm_head.weight)
+        if self.config.tie_word_embeddings:
+            self.lm_head.weight = self.embed_tokens.weight
+        else:
+            self.lm_head.weight.copy_(full_model.lm_head.weight)
         for tp_layer, full_layer in zip(self.layers, full_model.layers):
             tp_layer.load_tp_from_full_layer(full_layer)
         if self.mtp is not None and full_model.mtp is not None:
@@ -113,6 +159,40 @@ class Qwen3_8ForCausalLM(nn.Module):
             for tp_l, full_l in zip(self.mtp.layers, full_model.mtp.layers):
                 tp_l.load_tp_from_full_layer(full_l)
 
+    @torch.no_grad()
+    def load_hf_state_dict(
+        self,
+        raw_state_dict: Mapping[str, torch.Tensor],
+        strict: bool = True,
+        device: Optional[Union[str, torch.device]] = None,
+        dtype: Optional[torch.dtype] = None,
+    ) -> Tuple[List[str], List[str]]:
+        """从 HuggingFace 权重字典加载参数（自动过滤视觉权重、支持 `tie_word_embeddings`、块级 FP8 与 TP 切片）。"""
+        from .weight_loader import load_hf_state_dict
+
+        return load_hf_state_dict(
+            self, raw_state_dict, strict=strict, device=device, dtype=dtype
+        )
+
+    @torch.no_grad()
+    def load_hf_safetensors(
+        self,
+        checkpoint_path: Union[str, Path],
+        strict: bool = True,
+        device: str = "cpu",
+        dtype: Optional[torch.dtype] = None,
+    ) -> Tuple[List[str], List[str]]:
+        """从单文件或分片 `safetensors` 检查点目录流式加载权重（跳过纯视觉分片）。"""
+        from .weight_loader import load_hf_safetensors
+
+        return load_hf_safetensors(
+            self,
+            checkpoint_path=checkpoint_path,
+            strict=strict,
+            device=device,
+            dtype=dtype,
+        )
+
     @torch.inference_mode()
     def forward(
         self,
@@ -121,6 +201,7 @@ class Qwen3_8ForCausalLM(nn.Module):
         cache_pool: Qwen3_8HybridCachePool,
         forward_batch: ForwardBatch,
         return_all_logits: bool = False,
+        logits_indices: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         lang_model = self.model.language_model
 
@@ -133,7 +214,7 @@ class Qwen3_8ForCausalLM(nn.Module):
                 hidden_states, positions, cache_pool, forward_batch
             )
 
-        # 3. 提取每个请求最后一个 token 的隐状态（或全部 token 隐状态用于 MTP 验证）计算 Logits
+        # 3. 提取每个请求最后一个 token 的隐状态（或指定位置/全部 token 隐状态）计算 Logits
         ext_lens_t = (
             forward_batch.extend_lens_tensor
             if forward_batch.extend_lens_tensor is not None
@@ -144,6 +225,11 @@ class Qwen3_8ForCausalLM(nn.Module):
         last_token_indices = torch.cumsum(ext_lens_t, dim=0) - 1
         self._last_hidden_states = hidden_states
         self._last_token_hidden_states = hidden_states[last_token_indices]
+        if logits_indices is not None:
+            if logits_indices.numel() == 0:
+                return hidden_states.new_empty((0, self.config.vocab_size))
+            selected_hidden = lang_model.norm(hidden_states[logits_indices])
+            return self.lm_head(selected_hidden)
         if return_all_logits:
             return self.lm_head(lang_model.norm(hidden_states))
         last_hidden = lang_model.norm(self._last_token_hidden_states)
@@ -158,9 +244,11 @@ class Qwen3_8ForCausalLM(nn.Module):
         mtp_cache_pool: Qwen3_8HybridCachePool,
         forward_batch: ForwardBatch,
         main_hidden_states: Optional[torch.Tensor] = None,
+        return_logits: bool = True,
     ) -> torch.Tensor:
         """
         使用 `mtp` 预测头融合主模型隐状态与下一 Token 词嵌入，前向预测投机草稿 Token 的 Logits (`[batch_size, vocab_size]`)。
+        当 `return_logits=False` 时（如中间 Prefill 分块填充 MTP KV 或前缀分叉校准），跳过末尾 `lm_head` 投影以节省开销。
         """
         if self.mtp is None:
             raise RuntimeError(
@@ -181,6 +269,8 @@ class Qwen3_8ForCausalLM(nn.Module):
             mtp_cache_pool=mtp_cache_pool,
             forward_batch=forward_batch,
         )
+        if not return_logits:
+            return mtp_hidden.new_empty((0, self.config.vocab_size))
         if mtp_hidden.shape[0] > forward_batch.batch_size:
             ext_lens_t = (
                 forward_batch.extend_lens_tensor

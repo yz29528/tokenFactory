@@ -156,12 +156,12 @@ class RadixCache:
                 break
 
             child = node.children[first_token]
-            child.last_access_time = TreeNode.next_access_tick()
 
             prefix_len = self._common_prefix_len(child.key, key[idx:])
             if prefix_len < len(child.key):
                 # 匹配在边的中间断开，分裂节点（分裂出的 child.linear_state_slot 为 None）
                 child = self._split_node(child, prefix_len)
+            child.last_access_time = TreeNode.next_access_tick()
 
             matched_values.extend(child.value)
             node = child
@@ -188,6 +188,28 @@ class RadixCache:
         res = self.match_prefix_hybrid(key)
         return res.matched_kv_slots, res.last_kv_node
 
+    def has_exact_cached_state(self, key: List[int]) -> bool:
+        """检查树中是否存在与完整 `key` 精确对齐且拥有有效 `linear_state_slot` 及末尾隐状态的节点（不触发边分裂）。"""
+        if not key or self.req_to_state_pool is None:
+            return False
+        node = self.root
+        idx = 0
+        while idx < len(key):
+            first_token = key[idx]
+            if first_token not in node.children:
+                return False
+            child = node.children[first_token]
+            prefix_len = self._common_prefix_len(child.key, key[idx:])
+            if prefix_len < len(child.key):
+                return False
+            node = child
+            idx += prefix_len
+        return (
+            node.linear_state_slot is not None
+            and self.req_to_state_pool.snapshot_last_hidden.get(node.linear_state_slot)
+            is not None
+        )
+
     def insert(self, key: List[int], value: Optional[List[int]] = None) -> int:
         """
         将一段 token 序列 `key` 及其对应的 KV Cache 槽位 `value` 插入树中。
@@ -211,15 +233,16 @@ class RadixCache:
                 break
 
             child = node.children[first_token]
-            child.last_access_time = TreeNode.next_access_tick()
 
             prefix_len = self._common_prefix_len(child.key, key[idx:])
             if prefix_len == len(child.key):
+                child.last_access_time = TreeNode.next_access_tick()
                 node = child
                 idx += prefix_len
             else:
                 # 部分匹配，分裂节点后跳出循环，插入新分支
                 node = self._split_node(child, prefix_len)
+                node.last_access_time = TreeNode.next_access_tick()
                 idx += prefix_len
                 break
 
@@ -302,6 +325,14 @@ class RadixCache:
                 snapshot_slot=node.linear_state_slot,
                 debug_tag=debug_tag,
             )
+        elif (
+            self.req_to_state_pool.snapshot_last_hidden.get(node.linear_state_slot)
+            is None
+            and self.req_to_state_pool.working_last_hidden[req_idx] is not None
+        ):
+            self.req_to_state_pool.snapshot_last_hidden[node.linear_state_slot] = (
+                self.req_to_state_pool.working_last_hidden[req_idx].detach().clone()
+            )
 
         node.last_access_time = TreeNode.next_access_tick()
         return node.linear_state_slot
@@ -382,6 +413,9 @@ class RadixCache:
             if self.on_kv_free is not None and duplicate_slots:
                 self.on_kv_free(duplicate_slots)
 
+        # 先释放旧锁，使不再被其它请求引用的祖先节点快照在快照池满时可被当前终点复用
+        self.dec_lock_ref(last_locked_node)
+
         if capture_linear_state and self.req_to_state_pool is not None and token_ids:
             _, end_node = self.match_prefix(token_ids)
             self.attach_node_linear_state(
@@ -390,7 +424,6 @@ class RadixCache:
                 debug_tag=f"LinearState(len={len(token_ids)})",
             )
 
-        self.dec_lock_ref(last_locked_node)
         self.req_to_token_pool.free_req(req_idx)
 
     def abort_req(
@@ -486,6 +519,8 @@ class RadixCache:
 
         if self.token_to_kv_pool is not None and evicted_values:
             self.token_to_kv_pool.free(evicted_values)
+            if self.on_kv_free is not None:
+                self.on_kv_free(evicted_values)
 
         return evicted_values
 

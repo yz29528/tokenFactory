@@ -50,12 +50,21 @@ class DetokenizerManager:
             finished_flags=list(msg.finished_flags),
             cached_prefix_lens=list(msg.cached_prefix_lens),
             chunk_progress=list(msg.chunk_progress),
+            errors=list(msg.errors) if msg.errors else [None] * len(msg.req_ids),
+            finish_reasons=(
+                list(msg.finish_reasons)
+                if msg.finish_reasons
+                else [None] * len(msg.req_ids)
+            ),
         )
 
         multi_tokens = msg.multi_token_ids or [None] * len(msg.req_ids)
-        for req_id, tok_id, extra_toks, finished in zip(
-            msg.req_ids, msg.new_token_ids, multi_tokens, msg.finished_flags
+        errors = msg.errors or [None] * len(msg.req_ids)
+        for req_id, tok_id, extra_toks, finished, err in zip(
+            msg.req_ids, msg.new_token_ids, multi_tokens, msg.finished_flags, errors
         ):
+            tok_count = len(extra_toks) if extra_toks else (1 if tok_id is not None else 0)
+            str_out.new_token_counts.append(tok_count)
             if self._hf_tokenizer is not None:
                 tok_hist = self.req_token_ids_history.setdefault(req_id, [])
                 prev_emitted = self.req_emitted_text.get(req_id, "")
@@ -81,6 +90,9 @@ class DetokenizerManager:
                     self.req_emitted_text[req_id] = stable_text
                     str_out.delta_texts.append(delta)
                     str_out.full_texts.append(stable_text)
+                elif err is not None or finished:
+                    str_out.delta_texts.append("")
+                    str_out.full_texts.append(prev_emitted)
                 else:
                     str_out.delta_texts.append("[chunk_only]")
                     str_out.full_texts.append(prev_emitted)
@@ -98,9 +110,13 @@ class DetokenizerManager:
                 str_out.delta_texts.append("".join(pieces))
                 str_out.full_texts.append("".join(history))
             elif tok_id is None:
-                # 处于中间 Chunked Prefill 阶段，尚未产出生成 Token
-                str_out.delta_texts.append("[chunk_only]")
-                str_out.full_texts.append("".join(history))
+                if err is not None or finished:
+                    str_out.delta_texts.append("")
+                    str_out.full_texts.append("".join(history))
+                else:
+                    # 处于中间 Chunked Prefill 阶段，尚未产出生成 Token
+                    str_out.delta_texts.append("[chunk_only]")
+                    str_out.full_texts.append("".join(history))
             else:
                 piece = self._decode_token(tok_id)
                 history.append(piece)

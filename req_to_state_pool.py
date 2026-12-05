@@ -60,6 +60,11 @@ class ReqToStatePool:
 
         # 模拟器/调试标签记录：记录每个槽位当前对应的状态摘要
         self.state_debug_tags: List[Optional[str]] = [None] * self.total_slots
+        # 记录每个活跃请求与快照槽位在节点末尾对应的主模型最后 1 个 Token 隐状态 [1, hidden_size]，支持相同 Prompt 100% 满命中免重算
+        self.working_last_hidden: List[Optional[torch.Tensor]] = [None] * self.max_reqs
+        self.snapshot_last_hidden: Dict[int, Optional[torch.Tensor]] = {
+            slot: None for slot in range(self.max_reqs, self.total_slots)
+        }
 
         # 若提供了 Qwen3_8Config，则分配真实的 48 层 Gated DeltaNet 物理状态张量
         if config is not None:
@@ -124,6 +129,7 @@ class ReqToStatePool:
             self.conv_state[:, req_idx].zero_()
             self.ssm_state[:, req_idx].zero_()
         self.state_debug_tags[req_idx] = "ZERO_STATE"
+        self.working_last_hidden[req_idx] = None
 
     def alloc_snapshot(self) -> Optional[int]:
         """从快照池申请 1 个空闲快照槽位 (`slot >= max_reqs`)。"""
@@ -150,6 +156,7 @@ class ReqToStatePool:
             self.conv_state[:, slot].zero_()
             self.ssm_state[:, slot].zero_()
         self.state_debug_tags[slot] = None
+        self.snapshot_last_hidden[slot] = None
         self.free_snapshot_slots.append(slot)
 
     def free_snapshots(self, slots: List[int]) -> None:
@@ -176,6 +183,10 @@ class ReqToStatePool:
         self.state_debug_tags[snapshot_slot] = (
             debug_tag or self.state_debug_tags[req_idx] or f"Snap(from_req_{req_idx})"
         )
+        last_hid = self.working_last_hidden[req_idx]
+        self.snapshot_last_hidden[snapshot_slot] = (
+            last_hid.detach().clone() if last_hid is not None else None
+        )
 
     @_inference_mode()
     def restore_snapshot(self, snapshot_slot: int, req_idx: int) -> None:
@@ -192,3 +203,7 @@ class ReqToStatePool:
             self.conv_state[:, req_idx].copy_(self.conv_state[:, snapshot_slot])
             self.ssm_state[:, req_idx].copy_(self.ssm_state[:, snapshot_slot])
         self.state_debug_tags[req_idx] = self.state_debug_tags[snapshot_slot]
+        snap_hid = self.snapshot_last_hidden.get(snapshot_slot)
+        self.working_last_hidden[req_idx] = (
+            snap_hid.detach().clone() if snap_hid is not None else None
+        )

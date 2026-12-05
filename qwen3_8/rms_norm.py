@@ -13,7 +13,7 @@ class Qwen3_8RMSNorm(nn.Module):
 
     def __init__(self, hidden_size: int, eps: float = 1e-6):
         super().__init__()
-        self.weight = nn.Parameter(torch.ones(hidden_size))
+        self.weight = nn.Parameter(torch.zeros(hidden_size))
         self.eps = eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -21,4 +21,4 @@ class Qwen3_8RMSNorm(nn.Module):
         x_fp32 = x.float()
         variance = x_fp32.pow(2).mean(dim=-1, keepdim=True)
         x_normed = x_fp32 * torch.rsqrt(variance + self.eps)
-        return (self.weight.float() * x_normed).to(orig_dtype)
+        return (x_normed * (1.0 + self.weight.float())).to(orig_dtype)

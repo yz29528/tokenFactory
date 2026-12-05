@@ -15,7 +15,19 @@ class TokenizedReqInput:
     max_new_tokens: int = 16
     eos_token_id: Optional[int] = None
     temperature: float = 0.0  # 0.0 表示 Greedy 贪心解码
+    top_p: float = 1.0
+    stop_token_ids: Optional[List[int]] = None
     vocab_updates: Dict[int, str] = field(default_factory=dict)
+
+
+@dataclass
+class AbortReqInput:
+    """
+    IPC 消息 (TokenizerManager -> Scheduler):
+    请求中止正在等待、预填充或解码中的指定请求并回收物理槽位。
+    """
+
+    req_id: str
 
 
 @dataclass
@@ -37,6 +49,9 @@ class BatchTokenIDOut:
     vocab_updates: Dict[int, str] = field(default_factory=dict)
     # 当启用 MTP 投机解码且单步验证通过多于 1 个 Token 时，记录每个请求的完整新增 Token 列表
     multi_token_ids: Optional[List[List[int]]] = None
+    # 若某请求因 OOM 或停机等原因被异常中止，记录对应的错误原因（正常请求为 None）
+    errors: List[Optional[str]] = field(default_factory=list)
+    finish_reasons: List[Optional[str]] = field(default_factory=list)
 
 
 @dataclass
@@ -54,6 +69,9 @@ class BatchStrOut:
     finished_flags: List[bool] = field(default_factory=list)
     cached_prefix_lens: List[int] = field(default_factory=list)
     chunk_progress: List[str] = field(default_factory=list)
+    errors: List[Optional[str]] = field(default_factory=list)
+    new_token_counts: List[int] = field(default_factory=list)
+    finish_reasons: List[Optional[str]] = field(default_factory=list)
 
 
 @dataclass

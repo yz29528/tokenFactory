@@ -75,13 +75,13 @@ out = (self.weight.float() * x_normed).view(orig_shape) * F.silu(gate.float())
 
 ## 🟠 P1：潜在 Bug / 健壮性
 
-### 4. Scheduler 中 MTP “首 Token 即停止” 分支是死代码，且一旦触发会 Double-Free
+### 4. Scheduler 中 MTP “首 Token 即停止” 分支是死代码，且一旦触发会污染线性状态
 
 - 位置：`engine/scheduler.py` → `step()` 的 Decode 分支（`if idx_tok == 0 and len(accepted_toks) == 2:`）
-- 问题：`ModelRunner.execute_batch_speculative` 中 `stops_on_first` 与 `Request.is_finished()` 条件完全等价，此时只会返回 `[target_1]`，该分支不可达。若将来两处条件不一致：
-  1. `out_cache_loc[1]` 会被 Scheduler 再次释放（Runner 已释放过）→ Double-Free 断言；
-  2. 即便不重复释放，线性工作区状态已多推进了 1 个 Token，`_retire_request` 会把错误状态挂成快照，污染 RadixCache。
-- 整改：删除该分支，改为显式契约断言，由 Runner 单点负责回滚：
+- 问题：`ModelRunner.execute_batch_speculative` 中 `stops_on_first` 与 `Request.is_finished()` 条件完全等价，命中时 Runner 会走回滚分支并只返回 `[target_1]`，该分支当前不可达。若将来两处条件不一致导致 Runner 返回了 `[target_1, bonus_2]`（此时 Runner 并未释放 `out_cache_loc[1]`）而 Scheduler 在 `idx_tok == 0` 提前停止：
+  1. Scheduler 该分支仅释放 `out_cache_loc[1]` 并抹除 `req_to_token`，**未回滚**已被 Runner 推进了第 2 个 Token 的线性工作区状态（`conv_state` / `ssm_state`）与 `mtp_cache_pool`；
+  2. 随后 `_retire_request` 会把推进过多的错误线性状态挂成快照，污染 `RadixCache`。
+- 整改：删除该死分支，改为显式契约断言，由 Runner 单点负责回滚：
 
 ```python
 for idx_tok, tok in enumerate(accepted_toks):
@@ -117,12 +117,12 @@ self.req_to_token_tensor[r_idx, req.cur_start_pos:req.cur_seq_len] = torch.tenso
 )
 ```
 
-MTP 路径中 `_run_mtp_for_req(out_locs=req.out_cache_loc)` 也要同步改为真实槽位或跳过 0 号槽。
+MTP 路径中 `_run_mtp_for_req(out_locs=...)` 也要同步改为传入 `req_to_token_table` 中的真实槽位（不要传 0 号槽或直接跳过，以免尚未写入 MTP KV 的共享槽位保持未初始化）。
 
 ### 6. Decode 槽位耗尽时直接 `raise` 会使整个 Scheduler 进程崩溃
 
 - 位置：`engine/scheduler.py` → `_build_mixed_chunked_batch`（`raise RuntimeError("KV Cache 物理池耗尽...")`）；Prefill 部分同理。
-- 整改：对无法推进的单个请求执行 abort，并向 Detokenizer 回传带错误标记的 finished 消息，而不是让进程退出：
+- 整改：对无法推进的单个请求执行 abort，并向 Detokenizer 回传带错误标记的 finished 消息，而不是让进程退出（注意若该步所有请求均被 abort 导致 `active_batch` 为空，`step()` 仍需将待回传的错误 finished 消息发出）：
 
 ```python
 if new_slot is None:
@@ -137,16 +137,17 @@ if new_slot is None:
 
 - 位置：`engine/scheduler.py` → `_preempt_request`
 - 问题与整改：
-  1. **已生成 Token 的 KV 被直接释放**：docstring 声称可复用 RadixCache 前缀，但 Decode 私有槽位 `[len(prompt), cached_token_count)` 被 free 掉，重新准入时会全部重算。建议抢占 Decode 请求时改为调用 `cache_unfinished_req`/`insert` 把 `full_token_ids[:cached_token_count]` 入树（可同时挂载线性快照），再解锁并释放行；若坚持当前做法，请修改 docstring。
-  2. **多个 victim 的优先级被反转**：每个 victim 都 `insert(0, ...)`，后抢占的排到前面。建议收集本步 victims，最后按原顺序一次性 `self.waiting_queue[0:0] = victims`。
-  3. **`free_mtp_slots` 重复调用**：先手动调用一次，`abort_req` 内的 `on_kv_free` 又调用一次。删除 `_preempt_request` 中的手动调用即可。
+  1. **已生成 Token 的 KV 被直接释放**：docstring 声称可复用 RadixCache 前缀，但 Decode 私有槽位 `[len(prompt), cached_token_count)` 被 `abort_req` free 掉，重新准入时会全部重算。建议抢占 Decode 请求时改为调用 `cache_unfinished_req`/`insert` 把 `full_token_ids[:cached_token_count]` 入树（可同时挂载线性快照），再解锁并释放行；若坚持当前“释放私有槽位以立即腾出空间”的做法，请修改 docstring。
+  2. **`free_mtp_slots` 重复调用**：先手动调用一次，`abort_req` 内的 `on_kv_free` 又调用一次。删除 `_preempt_request` 中的手动调用即可。
+
+> 注：原抢占循环按“先 `inflight_prefill_queue` 尾部、后 `running_batch` 尾部”的顺序从**低优先级向高优先级**弹出，因此逐个 `waiting_queue.insert(0, req)` 恰好维持了高优先级在前的顺序，**不存在**优先级反转问题（勿改为按弹出顺序 `waiting_queue[0:0] = victims`，否则反而会反转优先级）。
 
 ### 8. 其它小问题
 
 | 问题 | 位置 | 整改建议 |
 | --- | --- | --- |
 | Token 预算把 MTP verify（2 Token）按 1 计 | `_build_mixed_chunked_batch`：`remaining_budget = chunked_prefill_size - len(active_batch)` | 改为 `sum(len(r.cur_chunk_tokens) for r in active_batch)` |
-| 超长 Prompt 截尾保头，丢失最新内容 | `recv_requests` | 改为保留尾部 `prompt_ids[-(max_context_len-1):]`，或直接拒绝并回传错误 |
+| 超长 Prompt 截尾保头，丢失最新内容 | `engine/tokenizer_manager.py`（`submit_request`）& `engine/scheduler.py`（`recv_requests`） | 两处同步改为保留尾部 `prompt_ids[-(max_context_len-1):]`，或直接拒绝并回传错误 |
 | 收到 `ShutdownSignal` 后在途请求被静默丢弃 | `run_process_loop` | 退出前 drain：对 waiting/inflight/running 中请求回传 aborted finished 消息 |
 | `_estimate_inflight_budget_demand` 未被使用 | `scheduler.py` | 删除 |
 
@@ -159,7 +160,7 @@ if new_slot is None:
 - 位置：`ModelRunner.execute_batch_speculative` → `self.model(..., return_all_logits=True)`
 - 问题：词表 248320，`num_tokens × vocab` 的 logits 显存开销巨大。
 - 整改：给 `Qwen3_8ForCausalLM.forward` 增加 `logits_indices: Optional[Tensor]` 参数，只对需要的位置计算 logits：
-  - Prefill 请求：仅最后 1 个位置；
+  - 完成最后一段的 Prefill 请求：仅最后 1 个位置（中间 Prefill chunk 甚至无需采样）；
   - MTP verify 请求：2 个位置；
   - 普通 Decode：1 个位置。
 
@@ -170,15 +171,15 @@ if new_slot is None:
 - 位置：`engine/model_runner.py` → `_run_mtp_for_req` 开头的 prefix 校准循环
 - 问题：每请求每步 O(seq_len) Python 循环 + `.tolist()` 同步；且不在 `_mtp_slot_hidden` 中的槽位被静默跳过，可能残留陈旧 MTP KV（只影响接受率）。
 - 整改：
-  - 只需检查“分叉点”：即请求准入时 `prefix_len_at_start - 1` 处的槽位（共享前缀的最后一个位置是唯一可能 next_token 不一致的位置）。在 `Request` 上记录 `mtp_fixed=False`，校准一次后置 True。
-  - 用 CPU 侧 `req_to_token_pool` 读取槽位，避免设备同步。
+  - 用 CPU 侧 `req_to_token_pool.req_to_token` 读取槽位，消除 GPU→CPU 设备同步。
+  - **注意**：`mtp_cache_pool` 按物理 KV 槽位全局共享，不能仅在准入时对 `prefix_len_at_start - 1` 做一次性 `mtp_fixed=True` 校准（并发同前缀请求后续步仍会覆写同一分叉槽位，后续到达的更短分叉请求也可能在 `< prefix_len_at_start - 1` 的更浅位置分裂并覆写槽位）。若需同时消除 O(seq_len) 扫描，可为共享槽位维护写入版本号/脏标记，仅当本请求上次校验后有前缀槽位被其它请求覆写时再重扫校准。
 
 ### 11. 共享前缀第二次命中时线性状态无法复用
 
 - 问题：快照仅在 Prompt 末尾和请求结束时挂载。A=`S+X` 后到达 B=`S+Y`：B 的 KV 命中 S，但 S 末尾无快照 → 线性层从 0 重算 S，第三个请求才受益。
-- 整改（任选）：
-  - 在 Chunked Prefill 的块边界（例如每 `N` 个 Token 或按 page 对齐位置）额外挂快照，受 `max_snapshots` 与 LRU 约束；
-  - 或在 `insert` 产生分裂点时，若当前请求恰好经过该点，则在该 chunk 边界处切块并捕获快照（类似现有“自愈”逻辑，但对**首次**插入也生效）。
+- 整改：
+  - 在 Chunked Prefill 的块边界（例如每 `N` 个 Token 或按 page 对齐位置）额外周期性挂载快照，受 `max_snapshots` 与 LRU 约束，使第二个请求即可从最近的周期锚点恢复。
+  - （注：首次插入 A 时树中尚未出现 B，无法预知未来的分裂点 `S`；而并发 `insert` 分裂时 B 的线性工作区状态也已越过 `S`，故仅靠分裂点挂载无法解决第二次命中重算。）
 
 ---
 
